@@ -263,6 +263,12 @@ SegmentBoundary FindSegmentEnd(const std::vector<Pivot> &p, std::size_t start, i
     const std::vector<Element> &s = fs.seq;
     if (!FeatureFractal(s[i - 1], s[i], s[i + 1], dir)) continue;
     std::size_t end = dir > 0 ? s[i].highAt : s[i].lowAt;
+    // 线段终点须是段内极值（第67课）：早先缺口分型未获确认也未被新极值破坏时，
+    // 其后较不极端的分型不能结束本段，须等待确认或新极值
+    bool extreme = true;
+    for (std::size_t k = start + 1; k < end && extreme; k += 2)
+      if (MoreExtremePivot(p[end], p[k]) && p[k].Price() != p[end].Price()) extreme = false;
+    if (!extreme) continue;
     SegmentBoundary boundary{static_cast<int>(end), p[s[i].firstInner].index, p[s[i].lastInner].index};
     if (Overlap(s[i - 1].low, s[i - 1].high, s[i].low, s[i].high)) return boundary;
     std::size_t limit = end + 2;
