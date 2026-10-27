@@ -30,7 +30,7 @@ TEST(PresetsShareFamilyAcrossLevelAndProjectionAndExplicitPublication)
   tdx::ResetForTesting();
   auto stroke=Raw(tdx::Pivots,0),segment=Raw(tdx::Pivots,1);
   CHECK(stroke!=segment);CHECK(tdx::AnalysisBuildsForTesting()==1);
-  tdx::PresetTextForTesting("[3]\noutputs.levels=segment\nprojection.segmentBoundary=first\n[4]\noutputs.levels=stroke\nsignals.publication=early\n[5]\noutputs.events=off\n");
+  tdx::PresetTextForTesting("[3]\noutputs.levels=segment\nprojection.segmentBoundary=last\n[4]\noutputs.levels=stroke\nsignals.publication=early\n[5]\noutputs.events=off\n");
   CHECK(Raw(tdx::Pivots,3)!=segment);CHECK(tdx::AnalysisBuildsForTesting()==1);
   auto standard=Raw(tdx::Signals,0),early=Raw(tdx::Signals,4);
   CHECK(standard!=early);CHECK(Raw(tdx::EarlySignals,0)==standard);

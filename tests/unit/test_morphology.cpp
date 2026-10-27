@@ -133,7 +133,80 @@ TEST(CommunityStrokeBoundaries)
   CHECK(ends[0].index == 1 && ends[1].index == 3 && ends[2].index == 5);
 }
 
-// 三根包含特征笔；社区投影不改变第67/71课极值判定（方案a）。
+// 第71课：假设转折点前后第一、二元素不做包含，包含按原线段方向；第二元素包含第一元素时，
+// 第三元素整体回落即成分型（指南特例一）
+TEST(SegmentFeatureTurnNotMerged)
+{
+  auto pivots = [](std::vector<float> prices) {
+    std::vector<Pivot> out;
+    for (std::size_t i = 0; i < prices.size(); ++i)
+    {
+      Pivot p; p.index = static_cast<int>(i);
+      p.kind = i % 2 == 0 ? Kind::Bottom : Kind::Top;
+      p.high = p.low = prices[i];
+      out.push_back(p);
+    }
+    return out;
+  };
+  auto indexes = [](const std::vector<Pivot> &ends) {
+    std::vector<int> out;
+    for (const auto &p : ends) out.push_back(p.index);
+    return out;
+  };
+  auto deep = SegmentPivotsFeature(pivots({0,10,5,15,7,18,6,20,4,14,3,13,2}));
+  REQUIRE(deep.size() >= 2);
+  CHECK(deep[1].index == 7 && deep[1].firstFeatureIndex == 7);
+  // 上证3分钟（2025-09-29起）：3828后下跌一笔包含其前特征元素，连续合并会吞掉3755、3828两个分界点
+  auto sse = pivots({3835,3858,3780,3796,3762,3782,3755,3823,3806,3828,3800,3812,3790,3802,3740,3770,3750,3822,
+                     3786,3812,3790,3802,3720,3740,3700,3730,3675,3700});
+  CHECK((indexes(SegmentPivotsFeature(sse)) == std::vector<int>{1, 6, 9, 14, 17}));
+  SegmentStream stream({SegmentMethod::Feature});
+  for (std::size_t n = 4; n <= sse.size(); ++n)
+  {
+    std::vector<Pivot> prefix(sse.begin(), sse.begin() + n);
+    stream.Update(prefix, n - 1);
+    CHECK(indexes(stream.Pivots()) == indexes(SegmentPivotsFeature(prefix)));
+  }
+}
+
+// 已确认起点被一笔破坏（指南9.1）：下跌段止于5(60)，5→8上涨三笔，8→9一笔跌破60，10再破8
+TEST(SegmentStartBreakModes)
+{
+  std::vector<float> prices{100,80,90,70,85,60,75,65,95,50,99,70,80,60,75};
+  std::vector<Pivot> s;
+  for (std::size_t i = 0; i < prices.size(); ++i)
+  {
+    Pivot p; p.index = static_cast<int>(i);
+    p.kind = i % 2 == 0 ? Kind::Top : Kind::Bottom;
+    p.high = p.low = prices[i];
+    s.push_back(p);
+  }
+  auto run = [&](SegmentConfig config) {
+    std::vector<int> out;
+    for (const auto &p : SegmentPivots(s, config)) out.push_back(p.index);
+    SegmentStream stream(config);
+    for (std::size_t n = 4; n <= s.size(); ++n)
+    {
+      std::vector<Pivot> prefix(s.begin(), s.begin() + n);
+      stream.Update(prefix, n - 1);
+      auto batch = SegmentPivots(prefix, config);
+      CHECK(stream.Pivots().size() == batch.size());
+      for (std::size_t i = 0; i < batch.size() && i < stream.Pivots().size(); ++i)
+        CHECK(stream.Pivots()[i].index == batch[i].index);
+    }
+    return out;
+  };
+  using M = SegmentMethod;
+  using B = SegmentStartBreak;
+  CHECK((run({M::Feature, B::Keep}) == std::vector<int>{0, 5, 10}));      // 方法B：50留在上涨段内
+  CHECK((run({M::Feature, B::Revise}) == std::vector<int>{0, 9}));        // 方法A：前段延伸到50
+  CHECK((run({M::Feature, B::Stroke}) == std::vector<int>{0, 5, 8, 9}));  // 方法C：8→9一笔成段
+  CHECK((run({M::Heuristic, B::Keep}) == std::vector<int>{0, 5, 10, 13}));
+  CHECK((run({M::Heuristic, B::Revise}) == std::vector<int>{0, 9, 12}));
+  CHECK((run({M::Heuristic, B::Stroke}) == std::vector<int>{0, 5, 8, 9, 12}));
+}
+
+// featureMerged：三根包含特征笔；社区投影不改变第67/71课极值判定（方案a）。
 TEST(SegmentMergedBoundaryExamples)
 {
   auto pivots = [](std::vector<float> prices, bool mirror) {
@@ -156,7 +229,7 @@ TEST(SegmentMergedBoundaryExamples)
         : std::vector<float>{0,10,5,15,7,20,4,18,8,14,3,13,2};
       if (test == 2) prices[7] = 20; // 等值极值沿用后一笔
       auto s = pivots(prices, mirror);
-      auto ends = SegmentPivotsFeature(s);
+      auto ends = SegmentPivotsFeature(s, SegmentMethod::FeatureMerged);
       REQUIRE(ends.size() >= 2);
       const auto &p = ends[1];
       CHECK(p.index == (test == 1 ? 5 : 7));
@@ -167,12 +240,12 @@ TEST(SegmentMergedBoundaryExamples)
         CHECK(DisplayPivotIndex(p, config) == (digit == 0 ? p.index : digit == 1 ? 3 : 7));
       }
       // 从非极值首笔开始重算会被组内更高/低点破坏；投影仍保留3，不偷偷回退到极值。
-      SegmentStream stream(SegmentMethod::Feature);
+      SegmentStream stream({SegmentMethod::FeatureMerged});
       for (std::size_t n = 4; n <= s.size(); ++n)
       {
         std::vector<Pivot> prefix(s.begin(), s.begin() + n);
         stream.Update(prefix, n - 1);
-        auto batch = SegmentPivotsFeature(prefix);
+        auto batch = SegmentPivotsFeature(prefix, SegmentMethod::FeatureMerged);
         REQUIRE(stream.Pivots().size() == batch.size());
         for (std::size_t i = 0; i < batch.size(); ++i)
           CHECK(stream.Pivots()[i].index == batch[i].index &&
@@ -181,16 +254,16 @@ TEST(SegmentMergedBoundaryExamples)
       }
     }
     // 无包含时三种输出位置相同。
-    auto plain = SegmentPivotsFeature(pivots({0,10,5,15,7,12,4,11,3}, mirror));
+    auto plain = SegmentPivotsFeature(pivots({0,10,5,15,7,12,4,11,3}, mirror), SegmentMethod::FeatureMerged);
     REQUIRE(plain.size() >= 2);
     CHECK(plain[1].index == plain[1].firstFeatureIndex && plain[1].index == plain[1].lastFeatureIndex);
     // 缺口确认从真实极值7开始，不从显示首笔3开始；新极值则撤销该候选。
     auto gap = pivots({0,10,5,15,12,18,11,20,10,14,3,13,6,14,5,13}, mirror);
-    auto confirmed = SegmentPivotsFeature(gap);
+    auto confirmed = SegmentPivotsFeature(gap, SegmentMethod::FeatureMerged);
     REQUIRE(confirmed.size() >= 2);
     CHECK(confirmed[1].index == 7 && confirmed[1].firstFeatureIndex == 3 && confirmed[1].lastFeatureIndex == 7);
     gap[9].high = gap[9].low = mirror ? -21 : 21;
-    auto invalidated = SegmentPivotsFeature(gap);
+    auto invalidated = SegmentPivotsFeature(gap, SegmentMethod::FeatureMerged);
     CHECK(invalidated.size() < 2 || invalidated[1].index != 7);
   }
 }
@@ -460,7 +533,7 @@ TEST(SegmentConfirmedBoundaryIsNotRevertedByStroke)
     std::vector<int> out;
     for (const auto &p : SegmentPivotsFeature(s)) out.push_back(p.index);
     // 增量续算与批量一致
-    SegmentStream stream(SegmentMethod::Feature);
+    SegmentStream stream({SegmentMethod::Feature});
     for (std::size_t n = 4; n <= s.size(); ++n)
     {
       std::vector<Pivot> prefix(s.begin(), s.begin() + n);
@@ -482,11 +555,13 @@ TEST(SegmentConfirmedBoundaryIsNotRevertedByStroke)
   // 深证成指3分钟：17处缺口分型未确认也未被破，21处较高的底分型不能结束下跌段（终点须为段内极值）
   auto c = run({12486,12265,12385,12275,12330,12235,12255,12110,12160,11713,11905,11715,11970,11814,
                 11995,11720,11806,11687,11865,11736,11890,11732,11800,11750,11935,11700,11910,11740}, true);
-  CHECK((c == std::vector<int>{0, 9, 14}));
-  // 同例若15处先跌破9处低点：反向特征序列未及成分型，下跌段延续
+  // 第71课不合并转折两侧：14起下跌三笔至17，第二元素包含第一元素，第三元素抬高即止于17
+  CHECK((c == std::vector<int>{0, 9, 14, 17}));
+  // 同例若15处先跌破9处低点：下跌段延续；第71课第二元素不与第一元素合并，17（段内最低）后
+  // 第三元素整体抬高即成底分型，下跌段止于17（旧连续合并口径把17前后合并而无法结束）
   auto d = run({12486,12265,12385,12275,12330,12235,12255,12110,12160,11713,11905,11715,11970,11814,
                 11995,11700,11806,11687,11865,11736,11890,11732,11800,11750,11935,11700,11910,11740}, true);
-  CHECK((d == std::vector<int>{0}));
+  CHECK((d == std::vector<int>{0, 17}));
   // 启发式同口径
   auto heuristic = [](std::vector<float> prices) {
     std::vector<Pivot> s;

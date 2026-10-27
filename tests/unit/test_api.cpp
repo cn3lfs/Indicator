@@ -104,7 +104,7 @@ float TdxCode(int32_t type) { return static_cast<float>(type > 0 ? type : 10 - t
 
 TEST(ApiVersionAndStructSizes)
 {
-  CHECK(czsc_api_version() == CZSC_API_VERSION && CZSC_API_VERSION == 21);
+  CHECK(czsc_api_version() == CZSC_API_VERSION && CZSC_API_VERSION == 22);
   CHECK(czsc_build_commit() != nullptr && czsc_build_commit()[0] != 0);
   // 全部为 4 字节字段、无填充：逐字节确定
   CHECK(sizeof(czsc_pivot) == 7 * 4 && sizeof(czsc_center) == 14 * 4 && sizeof(czsc_movement) == 15 * 4);
@@ -416,7 +416,8 @@ Data Rising()
 TEST(ApiNested)
 {
   Data d = Rising();
-  legacy_test::Input lo = Input(d, 0), hi = Input(d, 1100);
+  // 覆盖计数依赖SSE上的高级别背驰，沿用 featureMerged 线段保持覆盖
+  legacy_test::Input lo = Input(d, 0), hi = Input(d, 1100, legacy_test::Events | legacy_test::Merged);
   void *hl = legacy_test::Build(&lo), *hh = legacy_test::Build(&hi);
   REQUIRE(hl && hh);
   Data other = Sse();
@@ -489,7 +490,8 @@ TEST(ApiMovementCompletion)
     }
     if (code == 0) CHECK(trends > 0 && ended > 0);
   }
-  legacy_test::Input lo = Input(d, 0), hi = Input(d, 1100);
+  // 覆盖计数依赖SSE上的高级别背驰，沿用 featureMerged 线段保持覆盖
+  legacy_test::Input lo = Input(d, 0), hi = Input(d, 1100, legacy_test::Events | legacy_test::Merged);
   void *hl = legacy_test::Build(&lo), *hh = legacy_test::Build(&hi), *hn = legacy_test::Nested(hl, hh);
   REQUIRE(hn != nullptr);
   Tables L = Read(hl), H = Read(hh);
@@ -771,13 +773,13 @@ TEST(ApiSegmentBoundaryProjection)
   for (int stroke = 0; stroke <= 4; ++stroke)
   {
     int baseCode = 1100 + stroke;
-    legacy_test::Input baseIn = Input(d, baseCode, legacy_test::Events | legacy_test::Higher);
+    legacy_test::Input baseIn = Input(d, baseCode, legacy_test::Events | legacy_test::Higher | legacy_test::Merged);
     void *base = legacy_test::Build(&baseIn);
     REQUIRE(base != nullptr);
     Tables expected = Read(base);
     for (int place : {10000, 20000})
     {
-      legacy_test::Input in = Input(d, baseCode + place, legacy_test::Events | legacy_test::Higher);
+      legacy_test::Input in = Input(d, baseCode + place, legacy_test::Events | legacy_test::Higher | legacy_test::Merged);
       void *h = legacy_test::Build(&in);
       REQUIRE(h != nullptr);
       Tables t = Read(h);

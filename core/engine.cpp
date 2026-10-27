@@ -47,7 +47,7 @@ class MorphologyStream
 public:
   MorphologyStream(const std::vector<Fractal> &fractals, const LevelConfig &config, const Series &source,
                    const SharedAnalysisInputs &inputs, bool needSegments)
-    : strokes(fractals,config,&source,&inputs.bars), segments(config.analysis.segment.method),
+    : strokes(fractals,config,&source,&inputs.bars), segments(config.analysis.segment),
       tables_(inputs.energy), needSegments_(needSegments) {}
   // 加入第 k 个分型；只登记变化，不重算下游
   void AddFractal(std::size_t k)
@@ -233,7 +233,7 @@ Snapshot BuildSnapshot(const std::vector<Fractal> &fractals, std::size_t count, 
   AssignEnergy(s.pivots, tables);
   if (config.level == CenterUnit::Stroke && config.analysis.center.strokeFormation == CenterFormation::Segment)
   {
-    auto segments = config.analysis.segment.method == SegmentMethod::Feature ? SegmentPivotsFeature(s.pivots) : SegmentPivotsHeuristic(s.pivots);
+    auto segments = SegmentPivots(s.pivots, config.analysis.segment);
     s.centers = BuildCentersInSegments(s.pivots, segments);
   }
   else s.centers = BuildCenters(s.pivots);

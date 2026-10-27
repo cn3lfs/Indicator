@@ -628,6 +628,7 @@ std::string ReadConfig(const czsc_config *c, chan::AnalysisConfig &out)
   out.segment.method=static_cast<chan::SegmentMethod>(c->segmentMethod);
   out.center.strokeFormation=static_cast<chan::CenterFormation>(c->centerStrokeFormation);
   out.signals.publication=static_cast<chan::SignalPublication>(c->signalsPublication);
+  out.segment.startBreak=static_cast<chan::SegmentStartBreak>(c->segmentStartBreak);
   return chan::Validate(out);
 }
 
@@ -635,7 +636,8 @@ czsc_config ExportConfig(const chan::AnalysisConfig &a)
 {
   return {sizeof(czsc_config),static_cast<int>(a.stroke.rule),static_cast<int>(a.stroke.endpoint),
     static_cast<int>(a.stroke.gap),a.stroke.gapThreshold,static_cast<int>(a.segment.method),
-    static_cast<int>(a.center.strokeFormation),static_cast<int>(a.signals.publication)};
+    static_cast<int>(a.center.strokeFormation),static_cast<int>(a.signals.publication),
+    static_cast<int>(a.segment.startBreak)};
 }
 
 std::string Project(Snapshot &s, const czsc_projection *p)

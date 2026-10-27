@@ -36,7 +36,7 @@ extern "C" {
  * 所有业务行保持v10布局；packed仅用于schema，其他POD按4字节字段布局。
  * 默认分析level0/1分别保留旧配置0/1100的业务字节。
  * v21移除first，strokeEndpoint=1改为后续相邻次高低补选second；布局与v20一致。 */
-#define CZSC_API_VERSION 21
+#define CZSC_API_VERSION 22
 
 /* czsc_signal.context 位定义（研判语义，信号确认当时计算、随信号冻结） */
 #define CZSC_CTX_ABC 0x01u            /* a+A+b+B+c 完整：一类的 c 段内含 B 中枢的三类点（第37课） */
@@ -55,10 +55,11 @@ typedef struct czsc_config
   int32_t strokeEndpoint;   /* 0极值/1后续相邻次高低补选/2合并K线包络 */
   int32_t strokeGap;        /* 0不处理/1计作一根/2大缺口成笔 */
   float gapThreshold;      /* 大缺口相对前根高/低阈值，默认0.02 */
-  int32_t segmentMethod;    /* 0启发式/1特征序列，默认1 */
+  int32_t segmentMethod;    /* 0启发式/1特征序列(第71课不合并转折两侧)/2特征序列连续合并，默认1 */
   int32_t centerStrokeFormation; /* 0进入段/1所属线段 */
   int32_t signalsPublication;    /* 0标准/1快速，默认0 */
-} czsc_config; /* size32，align4，两种指针宽度一致 */
+  int32_t segmentStartBreak;     /* 已确认线段起点被一笔破坏：0不回改/1修正前段/2一笔成段，默认0 */
+} czsc_config; /* size36，align4，两种指针宽度一致 */
 typedef struct czsc_projection
 {
   uint32_t size;

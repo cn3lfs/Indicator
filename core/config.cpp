@@ -21,7 +21,7 @@ bool AnalysisConfig::operator==(const AnalysisConfig &o) const
   auto a = Normalize(*this), b = Normalize(o);
   return a.stroke.rule == b.stroke.rule && a.stroke.endpoint == b.stroke.endpoint &&
     a.stroke.gap == b.stroke.gap && a.stroke.gapThreshold == b.stroke.gapThreshold &&
-    a.segment.method == b.segment.method && a.center.strokeFormation == b.center.strokeFormation &&
+    a.segment.method == b.segment.method && a.segment.startBreak == b.segment.startBreak && a.center.strokeFormation == b.center.strokeFormation &&
     a.signals.publication == b.signals.publication;
 }
 
@@ -33,7 +33,8 @@ std::string Validate(const AnalysisConfig &c)
   if(c.stroke.rule==StrokeRule::Fractal && c.stroke.gap!=GapRule::None) return "分型笔无跨度门槛，缺口策略必须为不处理";
   if (!std::isfinite(c.stroke.gapThreshold) || c.stroke.gapThreshold <= 0 || c.stroke.gapThreshold >= 1)
     return "缺口阈值须为0到1之间的有限小数";
-  if (c.segment.method != SegmentMethod::Heuristic && c.segment.method != SegmentMethod::Feature) return "线段算法无效";
+  if (static_cast<int>(c.segment.method) < 0 || static_cast<int>(c.segment.method) > 2) return "线段算法无效";
+  if (static_cast<int>(c.segment.startBreak) < 0 || static_cast<int>(c.segment.startBreak) > 2) return "线段起点被破处理无效";
   if (c.center.strokeFormation != CenterFormation::Entry && c.center.strokeFormation != CenterFormation::Segment) return "笔中枢构成无效";
   if (c.signals.publication != SignalPublication::Standard && c.signals.publication != SignalPublication::Early) return "信号发布策略无效";
   return {};
@@ -64,7 +65,10 @@ std::string AnalysisId(const AnalysisConfig &config)
     }
     out+=";stroke.gapThreshold=";out+=decimal;
   }
-  out+=";segment.method=";out+=c.segment.method==SegmentMethod::Feature ? "feature" : "heuristic";
+  const char *method[] = {"heuristic","feature","featureMerged"};
+  out+=";segment.method=";out+=method[static_cast<int>(c.segment.method)];
+  const char *startBreak[] = {"keep","revise","stroke"};
+  out+=";segment.startBreak=";out+=startBreak[static_cast<int>(c.segment.startBreak)];
   out+=";center.strokeFormation=";out+=c.center.strokeFormation==CenterFormation::Entry ? "entry" : "segment";
   out+=";signals.publication=";out+=c.signals.publication==SignalPublication::Standard ? "standard" : "early";
   return out;
@@ -79,14 +83,16 @@ std::string ApplyAnalysisField(AnalysisConfig &c, const std::string &key, const 
   const char *stroke[]={"strict","new","czsc","4k","fractal"};
   const char *endpoint[]={"extreme","second","bounded"};
   const char *gap[]={"none","asbar","large"};
-  const char *method[]={"heuristic","feature"};
+  const char *method[]={"heuristic","feature","featureMerged"};
+  const char *startBreak[]={"keep","revise","stroke"};
   const char *formation[]={"entry","segment"};
   const char *publication[]={"standard","early"};
   int v=-1;
   if (key=="stroke.rule") { v=choice(stroke,5); if(v>=0)c.stroke.rule=static_cast<StrokeRule>(v); }
   else if (key=="stroke.endpoint") { v=choice(endpoint,3); if(v>=0)c.stroke.endpoint=static_cast<StrokeEnd>(v); }
   else if (key=="stroke.gap") { v=choice(gap,3); if(v>=0)c.stroke.gap=static_cast<GapRule>(v); }
-  else if (key=="segment.method") { v=choice(method,2); if(v>=0)c.segment.method=static_cast<SegmentMethod>(v); }
+  else if (key=="segment.method") { v=choice(method,3); if(v>=0)c.segment.method=static_cast<SegmentMethod>(v); }
+  else if (key=="segment.startBreak") { v=choice(startBreak,3); if(v>=0)c.segment.startBreak=static_cast<SegmentStartBreak>(v); }
   else if (key=="center.strokeFormation") { v=choice(formation,2); if(v>=0)c.center.strokeFormation=static_cast<CenterFormation>(v); }
   else if (key=="signals.publication") { v=choice(publication,2); if(v>=0)c.signals.publication=static_cast<SignalPublication>(v); }
   else if (key=="stroke.gapThreshold")

@@ -5,7 +5,7 @@
 #include <memory>
 namespace legacy_test
 {
-constexpr int Events=1, Higher=2;
+constexpr int Events=1, Higher=2, Merged=4;  // Merged：线段用 featureMerged（旧整数记录无法表达）
 struct Input
 {
   uint32_t size; int32_t n; const float *high,*low,*close,*volume;
@@ -16,10 +16,10 @@ inline void *Build(const Input *in)
 {
   if(!in) return czsc_build(nullptr,nullptr,0);
   auto mapped=migration::MapLegacyConfig(in->config);
-  if(!mapped || in->size<sizeof(Input) || (in->flags & ~3)) return czsc_build(nullptr,nullptr,0);
+  if(!mapped || in->size<sizeof(Input) || (in->flags & ~7)) return czsc_build(nullptr,nullptr,0);
   const auto &a=mapped->analysis;
   czsc_config c{sizeof(c),static_cast<int>(a.stroke.rule),static_cast<int>(a.stroke.endpoint),0,.02f,
-    static_cast<int>(a.segment.method),static_cast<int>(a.center.strokeFormation),static_cast<int>(a.signals.publication)};
+    (in->flags & Merged) && a.segment.method==chan::SegmentMethod::Feature ? 2 : static_cast<int>(a.segment.method),static_cast<int>(a.center.strokeFormation),static_cast<int>(a.signals.publication),0};
   czsc_input raw{sizeof(raw),in->n,in->high,in->low,in->close,in->volume};
   unsigned outputs=3|CZSC_OUTPUT_NESTED;
   if(in->flags & Events)outputs|=CZSC_OUTPUT_EVENTS;

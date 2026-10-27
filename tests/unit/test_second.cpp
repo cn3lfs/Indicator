@@ -157,7 +157,7 @@ TEST(SecondRealFractalsAppearOnlyAtConfirmationAndFinalPrefixStaysStable)
 
 TEST(SecondConfigApiAndTdxPreset)
 {
-  CHECK(CZSC_API_VERSION==21 && czsc_api_version()==21);
+  CHECK(CZSC_API_VERSION==22 && czsc_api_version()==22);
   czsc_config config{};
   REQUIRE(czsc_config_parse("stroke.endpoint=second",&config)==0);
   CHECK(config.strokeEndpoint==1);

@@ -1,4 +1,4 @@
-# 通达信公式配置指南（api v21）
+# 通达信公式配置指南（api v22）
 
 当前公式使用小整数预设号。预设的分析参数、输出级别及显示投影写在 DLL 同目录的 UTF-8 `czsc-presets.ini` 中；公式通过 `TDXDLL1(函数号,H,L,预设号)` 选择预设。
 本文适用于当前 [公式包](../formulas/README.md)。旧公式中的 `1100`、`101000` 等十进制配置码已经停用，升级当前 DLL 时须一并换用当前公式。
@@ -36,7 +36,8 @@ INI可以显式覆盖0/1/2。新增预设未写字段的分析默认值与0相�
 | `stroke.endpoint` | `extreme` / `second` / `bounded` | `extreme` | 同型取更极值延伸 / 极值仅因跨度不足时补选其后相邻次高次低 / 合并K线包络约束 |
 | `stroke.gap` | `none` / `asbar` / `large` | `none` | 不处理 / 同向原始缺口计入跨度 / 计入跨度且大缺口可跳过跨度门槛 |
 | `stroke.gapThreshold` | 0与1之间的有限小数 | `0.02` | large策略的比例阈值，0.02为2%，严格超过才算大缺口 |
-| `segment.method` | `feature` / `heuristic` | `feature` | 特征序列法 / 保护点启发式 |
+| `segment.method` | `feature` / `featureMerged` / `heuristic` | `feature` | 特征序列法（第71课，转折点两侧不合并）/ 特征序列连续合并（旧口径，社区）/ 保护点启发式 |
+| `segment.startBreak` | `keep` / `revise` / `stroke` | `keep` | 已确认线段起点被其后一笔破坏：不回改（本段在被破前极值结束）/ 修正前段（前段延伸到新极值）/ 一笔成段（社区） |
 | `center.strokeFormation` | `entry` / `segment` | `entry` | 按进入段 / 笔中枢服从所属线段方向 |
 | `signals.publication` | `standard` / `early` | `standard` | 标准等待下一端点 / 真实端点分型确认且结构条件满足即提示 |
 
@@ -80,6 +81,7 @@ projection只改变显示位置，不改变线段划分、真实极值、力度�
 
 - `stroke.rule=fractal`只能使用`stroke.gap=none`。
 - `segment.method=heuristic`只能使用`projection.segmentBoundary=extreme`。
+- `segment.method=feature`的第二元素从转折点起算，`projection.segmentBoundary=first`与极值相同；需要旧“合并首笔”显示时用`featureMerged`。
 - `stroke.endpoint`一次只能选一种策略；second与bounded不能同时开启。
 - `stroke.gapThreshold`即使在none/asbar下也须为合法有限小数；只有large策略使用其数值参与分析身份。
 

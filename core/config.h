@@ -32,7 +32,8 @@ enum class CenterUnit : int
 enum class SegmentMethod : int
 {
   Heuristic = 0,  // 保护点启发式
-  Feature = 1,    // 特征序列（第67/71课）
+  Feature = 1,    // 特征序列（第67/71课）：假设转折点前后第一、二元素不做包含，包含按原线段方向
+  FeatureMerged = 2,  // 特征序列，社区/旧口径：按走势方向连续合并，转折点两侧亦合并
 };
 
 // 分界投影：社区显示口径；第67/71课的极值划分判定不变。
@@ -62,7 +63,18 @@ struct StrokeConfig
   GapRule gap = GapRule::None;
   float gapThreshold = 0.02f;
 };
-struct SegmentConfig { SegmentMethod method = SegmentMethod::Feature; };
+// 已确认线段起点被其后一笔破坏（指南9.2，原文未定义）
+enum class SegmentStartBreak : int
+{
+  Keep = 0,    // 不回改：本段在被破前最极端反向端点结束（第64课一笔不能破坏线段）
+  Revise = 1,  // 修正前段：前一线段延伸到新极值，端点保持段内极值
+  Stroke = 2,  // 一笔成段（社区）：破坏起点的那一笔升级为线段
+};
+struct SegmentConfig
+{
+  SegmentMethod method = SegmentMethod::Feature;
+  SegmentStartBreak startBreak = SegmentStartBreak::Keep;
+};
 struct CenterConfig { CenterFormation strokeFormation = CenterFormation::Entry; };
 struct SignalConfig { SignalPublication publication = SignalPublication::Standard; };
 

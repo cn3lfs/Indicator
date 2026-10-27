@@ -23,7 +23,7 @@ template<class T> bool Same(const std::vector<T> &a,const std::vector<T> &b)
 }
 TEST(Api20ConfigSchemaAndValidation)
 {
-  CHECK(sizeof(czsc_config)==32); CHECK(sizeof(czsc_projection)==12);
+  CHECK(sizeof(czsc_config)==36); CHECK(sizeof(czsc_projection)==12);
   CHECK(sizeof(czsc_config_field)==92); CHECK(sizeof(czsc_config_choice)==396); CHECK(sizeof(czsc_config_rule)==204);
   CHECK(sizeof(czsc_input)==(sizeof(void*)==8?40:24));
   czsc_config c{}; REQUIRE(czsc_config_default(&c)==0); CHECK(c.segmentMethod==1);
@@ -38,7 +38,7 @@ TEST(Api20ConfigSchemaAndValidation)
   c.gapThreshold=std::numeric_limits<float>::quiet_NaN();CHECK(czsc_config_validate(&c)!=0);CHECK(std::strlen(czsc_last_error())>0);
   c.gapThreshold=.02f;c.strokeEndpoint=3;CHECK(czsc_config_validate(&c)!=0);
   auto fields=Schema(czsc_config_fields); auto choices=Schema(czsc_config_choices); auto rules=Schema(czsc_config_rules);
-  CHECK(fields.size()==13); CHECK(rules.size()>=5);
+  CHECK(fields.size()==14); CHECK(rules.size()>=5);
   std::set<std::string> unique, keys;
   for(const auto &f:fields){CHECK(f.size==sizeof(f));CHECK(unique.insert(f.key).second);keys.insert(f.key);}
   for(const auto &o:choices){CHECK(o.size==sizeof(o));CHECK(unique.insert(o.key).second);CHECK(keys.count(o.field)==1);CHECK(o.note[0]!=0);CHECK(o.original==0 || o.lessons[0]!=0);}
@@ -52,7 +52,7 @@ TEST(Api20FamilyProjectionAndOutputSelection)
   auto raw=Read(czsc_level_pivots,h,1); auto centers=Read(czsc_level_centers,h,1);
   auto events=Read(czsc_level_events,h,1); auto signals=Read(czsc_level_signals,h,1);
   int count=0;auto *nested=czsc_nested_rows(h,&count);std::vector<czsc_nested> original(nested,nested+count);
-  czsc_projection p{sizeof(p),1,0};CHECK(czsc_set_projection(h,&p)==0);
+  czsc_projection p{sizeof(p),2,0};CHECK(czsc_set_projection(h,&p)==0);  // 第71课第二元素自转折点起，首笔投影即极值
   auto projected=Read(czsc_level_pivots,h,1);CHECK(projected.size()==raw.size());
   bool changed=false;for(std::size_t i=0;i<raw.size();++i){CHECK(projected[i].extremeIndex==raw[i].extremeIndex);changed|=projected[i].index!=raw[i].index;}
   CHECK(changed);CHECK(Same(events,Read(czsc_level_events,h,1)));CHECK(Same(signals,Read(czsc_level_signals,h,1)));

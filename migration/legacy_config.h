@@ -25,7 +25,9 @@ inline std::optional<chan::LevelConfig> MapLegacyConfig(int code)
 // 仅回归工具核对映射，不支持新缺口配置。
 inline int LegacyCode(const chan::LevelConfig &c)
 {
-  if (c.analysis.stroke.gap!=chan::GapRule::None || c.analysis.stroke.endpoint==chan::StrokeEnd::Second) return -1;
+  if (c.analysis.stroke.gap!=chan::GapRule::None || c.analysis.stroke.endpoint==chan::StrokeEnd::Second ||
+      c.analysis.segment.method==chan::SegmentMethod::FeatureMerged ||
+      c.analysis.segment.startBreak!=chan::SegmentStartBreak::Keep) return -1;
   return static_cast<int>(c.analysis.stroke.rule)+
     static_cast<int>(c.level)*100+static_cast<int>(c.analysis.segment.method)*1000+
     static_cast<int>(c.projection.segmentBoundary)*10000+static_cast<int>(c.analysis.center.strokeFormation)*100000+

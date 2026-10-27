@@ -86,7 +86,7 @@ struct Horizon
 class SegmentStream
 {
 public:
-  explicit SegmentStream(SegmentMethod method) : method_(method) {}
+  explicit SegmentStream(SegmentConfig config) : method_(config.method), startBreak_(config.startBreak) {}
   int Update(const std::vector<Pivot> &strokes, std::size_t dirty);
   const std::vector<Pivot> &Pivots() const { return out_; }
   // 已定型线段端点数：输入前 inputFinal 个端点不再改变时，视界落在其内的最后检查点之前的输出不再改变
@@ -107,6 +107,7 @@ private:
   void RunHeuristic(const std::vector<Pivot> &s, bool fresh);
 
   SegmentMethod method_;
+  SegmentStartBreak startBreak_;
   std::vector<Pivot> out_;
   std::vector<Checkpoint> checkpoints_;
   Horizon horizon_;
@@ -117,7 +118,8 @@ private:
 // 端点序列：笔端点，或按配置进一步划分的线段端点
 std::vector<Pivot> StrokePivots(const std::vector<Fractal> &ends);
 std::vector<Pivot> SegmentPivotsHeuristic(const std::vector<Pivot> &strokes);
-std::vector<Pivot> SegmentPivotsFeature(const std::vector<Pivot> &strokes);
+std::vector<Pivot> SegmentPivotsFeature(const std::vector<Pivot> &strokes, SegmentMethod method = SegmentMethod::Feature);
+std::vector<Pivot> SegmentPivots(const std::vector<Pivot> &strokes, const SegmentConfig &config);
 // 仅用于输出投影；不可将此位置作为中枢/背驰/买卖点输入。
 int DisplayPivotIndex(const Pivot &pivot, const LevelConfig &config);
 std::vector<Pivot> BuildPivots(const std::vector<Fractal> &fractals, const LevelConfig &config, const Series *source = nullptr);
