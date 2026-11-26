@@ -157,7 +157,7 @@ struct Signal
   uint32_t context = 0;   // SignalContext 位掩码
   int secondBaseIndex = -1, secondTurnIndex = -1;  // 二类：一类基点K线、其后转折端点K线（第21课）
   int smallTurnBaseIndex = -1, smallTurnLeaveIndex = -1, smallTurnRetestIndex = -1;  // 小转大：一类基点、离开、回试K线
-  int priority = 0;    // 同根取胜优先级：一类>二类>三类
+  int priority = 0;    // 同根取胜优先级：一类(30)>三类(20)>二类(10)
   float stop = 0;      // 失效价（第20/21/27课）
   Divergence divergence;
 };
@@ -168,6 +168,48 @@ struct SignalEvent
   int bar = 0;
   Signal signal;
   bool revoked = false;
+};
+
+// 线段转折原因（第67/71课特征序列与起点被破调试证据，纯只读）
+enum class SegmentBreakReason : int8_t
+{
+  None = 0,
+  FeatureNoGap = 1,       // 第67课第一种情况：特征序列无缺口分型
+  FeatureGapConfirm = 2,  // 第67课第二种情况：有缺口，反向特征序列分型确认
+  StartBreakKeep = 3,     // 起点被破：已确认分界点不回改，在被破前极值收段（第64/71课）
+  StartBreakRevise = 4,   // 起点被破：修正前段延伸
+  StartBreakStroke = 5,   // 起点被破：社区一笔成段
+  Heuristic = 6,          // 保护点启发式确认
+};
+
+// 单个特征序列元素的区间证据（笔端点下标与覆盖原始K线范围，第67/71课）
+struct FeatureSpan
+{
+  int startPivot = -1, endPivot = -1;
+  int startBar = -1, endBar = -1;
+  float high = 0, low = 0;
+};
+
+// 线段转折点的特征序列调试证据（与线段转折端点一一对应，纯只读，不影响划分逻辑）
+struct SegmentEvidence
+{
+  int segmentPivot = -1;     // 对应线段端点下标
+  int pivotBar = -1;         // 线段端点真实极值K线下标
+  int direction = 0;         // 原线段方向 +1/-1
+  SegmentBreakReason reason = SegmentBreakReason::None;
+  bool hasGap = false;       // 第一元素与第二元素原始笔之间是否存在缺口（第67课）
+  int reverseConfirmBar = -1;// 第二种情况反向特征分型确认K线；无则 -1
+  FeatureSpan e1, e2, e3;    // 特征序列第一/二/三元素
+};
+
+// 只读末端预览虚笔（纯显示投影辅助，严禁进入核心结构/信号计算）
+struct VirtualTail
+{
+  bool valid = false;
+  int fromPivot = -1;        // 起点端点表下标（当前最后一个已确认端点）
+  int toIndex = -1;          // 预览末端原始K线下标
+  Kind kind = Kind::Top;     // 预览末端顶/底方向
+  float price = 0;           // 预览末端高/低价
 };
 
 }  // namespace chan

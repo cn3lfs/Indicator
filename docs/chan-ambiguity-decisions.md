@@ -11,6 +11,7 @@
 | 包含处理的初始方向（序列开头尚无上/下） | 第65课只定义了有前趋势时的方向 | 按高点差与低点差绝对值较大的一侧定向，等值取向上 | `ChooseDirection`（core/morphology.cpp） |
 | 分型中的“最高/最低”遇等值 | 第62课“最高/最低” | 严格大于/小于才算分型（无包含K线下等值只会出现在包含合并后） | `DetectFractals` |
 | 分型成立时刻 | 未定义 | 右侧首根非包含K线出现即成立（`confirmedAt`），此后并入的包含K线不改变分型 | `DetectFractals` |
+| 相邻同型分型等高顶 / 等低底取舍 | 第65/77课正文提及同向更极端者延伸，未给出等值时的唯一编码规则 | 等值向后延伸（`MoreExtreme` 采用 `>=`/`<=`） | `MoreExtreme`（core/morphology.cpp） |
 | 笔的价位 | 第62课“底分型+上升K线+顶分型” | 向上笔的顶须高于起点底分型K线高点（向下对称）；czsc 笔另加两端分型K线区间互不包含 | `PriceProgress` / `Nested` |
 | 特征序列有缺口时，分型极值被“等高”触及 | 第67课未定义 | 与分型极值持平不算再创新高/新低 | `FindSegmentEnd` |
 | 线段起点在新段确立前被破 | 第71课“先破第一笔开始位置，旧线段延续” | 起点顺延到考察区间内最极端的同型端点再考察（特征序列法与启发式同口径） | `StartBreak` / `SegmentStream::RunHeuristic` |
@@ -248,7 +249,7 @@ make test：48 cases, 0 failed checks；新社区事件回归在tests/fixtures/e
 [第79课](https://github.com/stockServ/chzhshch-108-plus/blob/main/108/0682-486e105c01000ck3-079.md)。只取正文，不将评论当作原文。
 
 第62/65课要求先包含处理，再由相邻顶底分型划笔；第77课强调一顶一底、独立K线与价位推进，
-并剔除前低后高的相邻顶、前高后低的相邻底，等值保留较早者。这支持合并分型极值的取舍，
+并剔除前低后高的相邻顶、前高后低的相邻底（该段仅为历史讨论背景；本仓库统一口径与上文形态学主表及下节一致，采用等值向后延伸，即 `MoreExtreme` 使用 `>=`/`<=`）。这支持合并分型极值的取舍，
 但没有直接规定本次更强的原始K线包络。向上包含可舍弃较低低点，向下包含可舍弃较高高点，
 所以不能将“所有原始K线不得越界”冒充原文必要条件；新选项original=0。
 
@@ -338,3 +339,17 @@ ABI仍为api v10，全部C结构体布局不变。
 | 兼容 | 数值1改为second，C API升v21且布局不变；旧first字符串与整数迁移拒绝，禁止自动重解释 |
 
 `docs/legacy-config-map.csv`和旧v10字节哈希为历史记录，含first的行已经退役，不代表v21仍支持迁移。其余160条迁移继续逐字节验证；原first的80条验证拒绝，不改写历史基线。
+
+## v23 拍板与新增边界
+
+在不改动缠论 108 课正文公理、不破坏批流合一单路径与前缀因果性的前提下，v23 统一以下口径与只读扩展边界：
+
+| 边界 | 原文 / 背景 | 本实现取 | 位置 |
+| --- | --- | --- | --- |
+| 同根信号取胜优先级 | 原文未定义同一K线上多类买卖点共存时的单一输出顺序 | 统一为一类 (30) > 三类 (20) > 二类 (10)；同步修正 `Signal::priority` 注释，既有实现与事件排序保持一致 | `core/model.h` / `core/signals.cpp` |
+| 相邻同型分型等高顶 / 等低底 | 第65/77课未给等值唯一编码规则 | 统一采用等值向后延伸（`MoreExtreme` 使用 `>=`/`<=`），消除历史段落表述张力 | `MoreExtreme`（`core/morphology.cpp`） |
+| 中枢延伸 9 段升级与扩展簇 | 第20课：9 段延伸对应高级别中枢；中心定理二区分扩展与新生 | 只读标注 `memberCount = lastPivot - firstPivot`、`extendedUpgrade = (memberCount >= 9)`，按连续 `CenterRelation::Expansion` 给出只读 `expansionCluster` 分组编号（非扩展 -1）；严禁合并或改写 `Center` 自身 `[ZD, ZG]` | `core/structure.*` / `adapter/czsc_api.*` |
+| 因果 BOLL(20, 2)（第90课） | 第90课以 BOLL 辅助判断第89课中阴阶段结束（取代 v5 暂不进 DLL 的暂缓项） | 按与 MACD/均线一致的 `PriceAt(i)` 计算 20 期 2 倍总体标准差，前 19 根按已有窗口计算、`double` 累计防浮点相消，严格因果无未来函数 | `BuildBollinger`（`core/dynamics.*`） |
+| 高层递归买卖点（闭合 R4） | 第17/24课同构递归（取代 v5 R4 暂缓项） | 对 `level >= 1` 递归层复用 `EnergyTables` O(1) 同色 MACD 面积前缀和与 DIF/DEA 计算背驰与一/二/三类买卖点；`signalFinalAt` 取全部依赖端点/中枢/走势定型时刻最晚者，未定型为 -1 | `BuildRecursion`（`core/recursion.*`） |
+| 调试透视表与 TDX 调试导出 | 交易软件与结构化调试需要查看包含合并、分型、特征序列与定型状态 | 新增默认关闭的 `OutputSelection::debug` / `CZSC_OUTPUT_DEBUG`（位掩码 32u）与 TDX `50..58` 调试导出及 `formulas/chan-main.txt` 默认关闭的 `调试开关`；纯只读投影，不参与任何核心判定或改变既有划分与 golden | `core/morphology.*` / `adapter/` / `tdx/` |
+| 末端只读预览虚笔 | 视觉预览最后已确认端点之后的未成笔价格延伸 | `ComputeVirtualTail` 从最后已确认端点之后扫描严格越过起点价的最极端K线（等值取后），仅用于 `CZSC_OUTPUT_DEBUG` 与 TDX 57 号只读显示，严禁写入 `Snapshot::pivots` 或进入核心结构/信号计算 | `ComputeVirtualTail`（`core/morphology.*`） |

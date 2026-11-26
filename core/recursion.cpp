@@ -1,5 +1,7 @@
 #include "core/recursion.h"
 
+#include "core/dynamics.h"
+#include "core/signals.h"
 #include "core/structure.h"
 
 #include <algorithm>
@@ -104,6 +106,95 @@ void BuildStructure(RecursiveLevel &l)
   l.boundaries = Boundaries(l);
 }
 
+// 计算本层信号的严格因果定型时刻（与 l.signals 一一对应；未定型 -1）。
+// 任何 signalFinalAt[i] >= 0 的信号在任意更长前缀中类型、价位、背驰、上下文与定型时刻均永不变化。
+void ComputeSignalFinalAt(RecursiveLevel &l, const std::vector<int> *knownBreakoutFinalAt = nullptr)
+{
+  auto finalRange = [&](std::size_t lo, std::size_t hi) -> int {
+    if (lo > hi || hi >= l.pivotFinalAt.size()) return -1;
+    int f = 0;
+    for (std::size_t k = lo; k <= hi; ++k)
+    {
+      f = Later(f, l.pivotFinalAt[k]);
+      if (f < 0) return -1;
+    }
+    return f;
+  };
+  auto movementOfCenter = [&](int center) -> int {
+    if (center < 0) return -1;
+    for (std::size_t m = 0; m < l.movements.size(); ++m)
+      if (l.movements[m].firstCenter <= center && center <= l.movements[m].lastCenter) return static_cast<int>(m);
+    return -1;
+  };
+
+  // 第20课：每个中枢的首次离开与回试定型时刻（含中枢自身定型与 BreakoutFor 读取视界）
+  std::vector<int> breakoutFinalAt(l.centers.size(), -1);
+  for (std::size_t ci = 0; ci < l.centers.size(); ++ci)
+  {
+    if (ci >= l.centerFinalAt.size() || l.centerFinalAt[ci] < 0) continue;
+    Horizon bh;
+    std::optional<Breakout> br = BreakoutFor(l.pivots, l.centers, ci, bh);
+    if (!br || bh.unbounded || bh.max >= l.pivotFinalAt.size()) continue;
+    int f = Later(l.centerFinalAt[ci], finalRange(0, bh.max));
+    if (knownBreakoutFinalAt && ci < knownBreakoutFinalAt->size()) f = Later(f, (*knownBreakoutFinalAt)[ci]);
+    breakoutFinalAt[ci] = f;
+  }
+
+  l.signalFinalAt.assign(l.signals.size(), -1);
+  // 第一遍：先确定一类买卖点（第21/24/37课，涉及走势分组、同中枢去重与 B 中枢 abc 上下文）
+  for (std::size_t i = 0; i < l.signals.size(); ++i)
+  {
+    const Signal &sig = l.signals[i];
+    if (sig.type != SignalType::Buy1 && sig.type != SignalType::Sell1) continue;
+    if (sig.pivot < 0 || static_cast<std::size_t>(sig.pivot) + 1 >= l.pivotFinalAt.size()) continue;
+    if (sig.center < 0 || static_cast<std::size_t>(sig.center) >= l.centerFinalAt.size()) continue;
+    int m = movementOfCenter(sig.center);
+    if (m < 0 || static_cast<std::size_t>(m) >= l.movementFinalAt.size()) continue;
+    int f = finalRange(0, static_cast<std::size_t>(sig.pivot) + 1);
+    f = Later(f, l.centerFinalAt[static_cast<std::size_t>(sig.center)]);
+    f = Later(f, l.movementFinalAt[static_cast<std::size_t>(m)]);
+    f = Later(f, breakoutFinalAt[static_cast<std::size_t>(sig.center)]);
+    l.signalFinalAt[i] = f;
+  }
+
+  // 第二遍：二类与三类买卖点（第20/21/44/61课）
+  for (std::size_t i = 0; i < l.signals.size(); ++i)
+  {
+    const Signal &sig = l.signals[i];
+    if (sig.type == SignalType::Buy1 || sig.type == SignalType::Sell1) continue;
+    if (sig.pivot < 0 || static_cast<std::size_t>(sig.pivot) + 1 >= l.pivotFinalAt.size()) continue;
+    int baseFinal = finalRange(0, static_cast<std::size_t>(sig.pivot) + 1);
+    if (baseFinal < 0) continue;
+
+    if (sig.type == SignalType::Buy2 || sig.type == SignalType::Sell2)
+    {
+      SignalType wantFirst = sig.type == SignalType::Buy2 ? SignalType::Buy1 : SignalType::Sell1;
+      int firstFinal = -1;
+      for (std::size_t j = 0; j < l.signals.size(); ++j)
+      {
+        if (l.signals[j].type == wantFirst && l.signals[j].index == sig.basedOnIndex)
+        {
+          firstFinal = l.signalFinalAt[j];
+          break;
+        }
+      }
+      int f = Later(baseFinal, firstFinal);
+      if (sig.center >= 0 && static_cast<std::size_t>(sig.center) < l.centerFinalAt.size())
+        f = Later(f, l.centerFinalAt[static_cast<std::size_t>(sig.center)]);
+      l.signalFinalAt[i] = f;
+    }
+    else if (sig.type == SignalType::Buy3 || sig.type == SignalType::Sell3)
+    {
+      if (sig.center < 0 || static_cast<std::size_t>(sig.center) >= breakoutFinalAt.size()) continue;
+      int m = movementOfCenter(sig.center);
+      if (m < 0 || static_cast<std::size_t>(m) >= l.movementFinalAt.size()) continue;
+      int f = Later(baseFinal, breakoutFinalAt[static_cast<std::size_t>(sig.center)]);
+      f = Later(f, l.movementFinalAt[static_cast<std::size_t>(m)]);
+      l.signalFinalAt[i] = f;
+    }
+  }
+}
+
 }  // namespace
 
 std::vector<int> MovementBoundaries(const std::vector<Pivot> &pivots, const std::vector<Center> &centers,
@@ -123,15 +214,23 @@ std::vector<RecursiveLevel> BuildRecursion(const Analysis &a, int maxLevels)
   base.movements = a.snapshot.movements;
   base.movementFinalAt = a.movementFinalAt;
   base.boundaries = Boundaries(base);
+  base.breakouts = a.snapshot.breakouts;
+  base.signals = a.snapshot.signals;
+  ComputeSignalFinalAt(base, &a.breakoutFinalAt);
   if (base.movements.empty()) return levels;
   levels.push_back(base);
+  const EnergyTables *tables = a.inputs ? &a.inputs->energy : nullptr;
   while (static_cast<int>(levels.size()) < maxLevels && levels.back().movements.size() >= 3)
   {
     RecursiveLevel next;
     NextPivots(levels.back(), next.pivots, next.pivotFinalAt);
     if (next.pivots.size() < 4) break;
+    if (tables) AssignEnergy(next.pivots, *tables);
     BuildStructure(next);
     if (next.centers.empty()) break;
+    next.breakouts = BuildBreakouts(next.pivots, next.centers);
+    next.signals = BuildSignals(next.pivots, next.centers, next.movements, next.breakouts, tables);
+    ComputeSignalFinalAt(next);
     levels.push_back(std::move(next));
   }
   return levels;

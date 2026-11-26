@@ -195,8 +195,8 @@ public:
   FeatureScan(const std::vector<Pivot> &p, std::size_t start, int dir, std::size_t limit, Horizon &h)
     : p_(p), start_(start), size_(std::min(limit, p.size())), dir_(dir), h_(h) {}
 
-  // 找下一个分型：first 为第一元素，second 为合并后的第二元素，raw 为第二元素原始笔
-  bool Next(Element &first, Element &second, Element &raw)
+  // 找下一个分型：first 为第一元素，second 为合并后的第二元素，raw 为第二元素原始笔，third 为第三元素
+  bool Next(Element &first, Element &second, Element &raw, Element &third)
   {
     for (;;)
     {
@@ -235,6 +235,7 @@ public:
         first = l;
         second = m;
         raw = mid;
+        third = right;
         return true;
       }
     }
@@ -332,7 +333,7 @@ class MergedScan
 public:
   MergedScan(const std::vector<Pivot> &p, std::size_t start, int dir, std::size_t limit, Horizon &h)
     : fs_(p, start, limit, h), dir_(dir) {}
-  bool Next(Element &first, Element &second, Element &raw)
+  bool Next(Element &first, Element &second, Element &raw, Element &third)
   {
     while (fs_.Settle(i_ + 1))
     {
@@ -341,6 +342,7 @@ public:
       if (!FeatureFractal(s[i - 1], s[i], s[i + 1], dir_)) continue;
       first = s[i - 1];
       second = raw = s[i];
+      third = s[i + 1];
       return true;
     }
     return false;
@@ -353,11 +355,54 @@ private:
 };
 
 template <class Scan>
-bool AnyFeatureFractal(const std::vector<Pivot> &p, std::size_t start, int dir, std::size_t limit, Horizon &h)
+bool AnyFeatureFractal(const std::vector<Pivot> &p, std::size_t start, int dir, std::size_t limit, Horizon &h,
+                       int *reverseConfirmBar = nullptr)
 {
   Scan fs(p, start, dir, limit, h);
-  Element first, second, raw;
-  return fs.Next(first, second, raw);
+  Element first, second, raw, third;
+  if (!fs.Next(first, second, raw, third)) return false;
+  if (reverseConfirmBar)
+  {
+    const Pivot &confirm = p[third.outer];
+    *reverseConfirmBar = confirm.fractalAt >= 0 ? confirm.fractalAt : confirm.index;
+  }
+  return true;
+}
+
+FeatureSpan MakeFeatureSpan(const std::vector<Pivot> &p, const Element &elem)
+{
+  FeatureSpan span;
+  span.startPivot = static_cast<int>(elem.firstInner);
+  span.endPivot = static_cast<int>(elem.outer);
+  span.startBar = p[elem.firstInner].index;
+  span.endBar = p[elem.outer].index;
+  span.high = elem.high;
+  span.low = elem.low;
+  return span;
+}
+
+void PushEvidence(std::vector<SegmentEvidence> &evidences, std::size_t outSize, int pivotBar, int dir,
+                  SegmentBreakReason reason)
+{
+  SegmentEvidence ev;
+  ev.segmentPivot = static_cast<int>(outSize) - 1;
+  ev.pivotBar = pivotBar;
+  ev.direction = dir;
+  ev.reason = reason;
+  evidences.push_back(ev);
+}
+
+void ReviseLastEvidence(std::vector<SegmentEvidence> &evidences, int pivotBar)
+{
+  if (evidences.empty()) return;
+  SegmentEvidence &ev = evidences.back();
+  ev.pivotBar = pivotBar;
+  ev.reason = SegmentBreakReason::StartBreakRevise;
+  ev.hasGap = false;
+  ev.reverseConfirmBar = -1;
+  ev.e1 = FeatureSpan{};
+  ev.e2 = FeatureSpan{};
+  ev.e3 = FeatureSpan{};
 }
 
 // 线段终点（第67课）：无缺口在分型极值结束；有缺口须反向特征序列分型确认，且须在原线段
@@ -367,14 +412,15 @@ struct SegmentBoundary
   int extreme = -1;
   int firstIndex = -1;
   int lastIndex = -1;
+  SegmentEvidence evidence;
 };
 
 template <class Scan>
 SegmentBoundary FindSegmentEnd(const std::vector<Pivot> &p, std::size_t start, int dir, Horizon &h)
 {
   Scan fs(p, start, dir, p.size(), h);
-  Element first, second, raw;
-  while (fs.Next(first, second, raw))
+  Element first, second, raw, third;
+  while (fs.Next(first, second, raw, third))
   {
     std::size_t end = dir > 0 ? second.highAt : second.lowAt;
     // 线段终点须是段内极值（第67课）：早先缺口分型未获确认也未被新极值破坏时，
@@ -383,9 +429,22 @@ SegmentBoundary FindSegmentEnd(const std::vector<Pivot> &p, std::size_t start, i
     for (std::size_t k = start + 1; k < end && extreme; k += 2)
       if (MoreExtremePivot(p[end], p[k]) && p[k].Price() != p[end].Price()) extreme = false;
     if (!extreme) continue;
-    SegmentBoundary boundary{static_cast<int>(end), p[second.firstInner].index, p[second.lastInner].index};
+    SegmentBoundary boundary;
+    boundary.extreme = static_cast<int>(end);
+    boundary.firstIndex = p[second.firstInner].index;
+    boundary.lastIndex = p[second.lastInner].index;
+    boundary.evidence.pivotBar = p[end].index;
+    boundary.evidence.direction = dir;
+    boundary.evidence.e1 = MakeFeatureSpan(p, first);
+    boundary.evidence.e2 = MakeFeatureSpan(p, second);
+    boundary.evidence.e3 = MakeFeatureSpan(p, third);
     // 缺口：合并后的第一元素与第二元素原始笔之间无重合（第67课）
-    if (Overlap(first.low, first.high, raw.low, raw.high)) return boundary;
+    if (Overlap(first.low, first.high, raw.low, raw.high))
+    {
+      boundary.evidence.reason = SegmentBreakReason::FeatureNoGap;
+      boundary.evidence.hasGap = false;
+      return boundary;
+    }
     std::size_t limit = end + 2;
     while (limit < p.size() && !(MoreExtremePivot(p[end], p[limit]) && p[limit].Price() != p[end].Price()))
     {
@@ -395,9 +454,13 @@ SegmentBoundary FindSegmentEnd(const std::vector<Pivot> &p, std::size_t start, i
     // 未找到时依赖到 limit（再创新极值处）为止，扫描到数据尽头则无界
     // 再创新极值的那一笔可作反向分型第三元素：它越过第二元素极值时分型已成立，早于新极值出现
     Horizon reverse;
-    if (AnyFeatureFractal<Scan>(p, end, -dir, std::min(limit + 1, p.size()), reverse))
+    int revBar = -1;
+    if (AnyFeatureFractal<Scan>(p, end, -dir, std::min(limit + 1, p.size()), reverse, &revBar))
     {
       h.Read(reverse.max);
+      boundary.evidence.reason = SegmentBreakReason::FeatureGapConfirm;
+      boundary.evidence.hasGap = true;
+      boundary.evidence.reverseConfirmBar = revBar;
       return boundary;
     }
     if (limit < p.size()) h.Read(limit); else h.Bound();
@@ -777,6 +840,7 @@ int SegmentStream::Update(const std::vector<Pivot> &s, std::size_t dirty)
   if (checkpoints_.empty())
   {
     out_.clear();
+    evidences_.clear();
     horizon_ = Horizon();
     if (method_ != SegmentMethod::Heuristic) RunFeature(s, true); else RunHeuristic(s, true);
   }
@@ -786,6 +850,8 @@ int SegmentStream::Update(const std::vector<Pivot> &s, std::size_t dirty)
     checkpoints_.pop_back();  // 续算会重新记录它
     out_.resize(cp.outSize);
     if (!out_.empty()) out_.back() = cp.outBack;
+    evidences_.resize(cp.evidenceSize);
+    if (cp.hasEvidenceBack && !evidences_.empty()) evidences_.back() = cp.evidenceBack;
     horizon_ = cp.horizon;
     start_ = cp.start;
     i_ = cp.i;
@@ -830,6 +896,9 @@ void SegmentStream::Save()
   cp.protect = protect_;
   cp.outSize = out_.size();
   if (!out_.empty()) cp.outBack = out_.back();
+  cp.evidenceSize = evidences_.size();
+  cp.hasEvidenceBack = !evidences_.empty();
+  if (cp.hasEvidenceBack) cp.evidenceBack = evidences_.back();
   cp.horizon = horizon_;
   checkpoints_.push_back(cp);
 }
@@ -874,11 +943,16 @@ void SegmentStream::RunFeature(const std::vector<Pivot> &s, bool fresh)
         if (MoreExtremePivot(s[top], s[i])) top = i;
       if (top >= start_ + 3 && FirstThreeOverlap(s, start_, horizon_))
       {
-        if (out_.back().index != s[top].index) out_.push_back(s[top]);
+        if (out_.back().index != s[top].index)
+        {
+          out_.push_back(s[top]);
+          PushEvidence(evidences_, out_.size(), out_.back().index, dir, SegmentBreakReason::StartBreakKeep);
+        }
         start_ = top;
         if (startBreak_ == SegmentStartBreak::Stroke && brk == top + 1)
         {
           out_.push_back(s[brk]);
+          PushEvidence(evidences_, out_.size(), out_.back().index, -dir, SegmentBreakReason::StartBreakStroke);
           start_ = brk;
         }
         continue;
@@ -887,6 +961,7 @@ void SegmentStream::RunFeature(const std::vector<Pivot> &s, bool fresh)
     if (extreme != start_)
     {
       out_.back() = s[extreme];
+      ReviseLastEvidence(evidences_, out_.back().index);
       start_ = extreme;
       continue;
     }
@@ -897,6 +972,11 @@ void SegmentStream::RunFeature(const std::vector<Pivot> &s, bool fresh)
       pivot.firstFeatureIndex = boundary.firstIndex;
       pivot.lastFeatureIndex = boundary.lastIndex;
       out_.push_back(pivot);
+      SegmentEvidence ev = boundary.evidence;
+      ev.segmentPivot = static_cast<int>(out_.size()) - 1;
+      ev.pivotBar = out_.back().index;
+      ev.direction = dir;
+      evidences_.push_back(ev);
     }
     start_ = static_cast<std::size_t>(end);
   }
@@ -933,11 +1013,16 @@ void SegmentStream::RunHeuristic(const std::vector<Pivot> &s, bool fresh)
         if (MoreExtremePivot(s[top], s[k])) top = k;
       if (out_.size() > 1 && top >= start_ + 3 && startBreak_ != SegmentStartBreak::Revise)
       {
-        if (out_.back().index != s[top].index) out_.push_back(s[top]);
+        if (out_.back().index != s[top].index)
+        {
+          out_.push_back(s[top]);
+          PushEvidence(evidences_, out_.size(), out_.back().index, dir, SegmentBreakReason::StartBreakKeep);
+        }
         start_ = top;
         if (startBreak_ == SegmentStartBreak::Stroke && i_ == top + 1)
         {
           out_.push_back(s[i_]);
+          PushEvidence(evidences_, out_.size(), out_.back().index, -dir, SegmentBreakReason::StartBreakStroke);
           start_ = i_;
         }
         has_ = false;
@@ -946,6 +1031,7 @@ void SegmentStream::RunHeuristic(const std::vector<Pivot> &s, bool fresh)
         continue;
       }
       out_.back() = s[i_];
+      ReviseLastEvidence(evidences_, out_.back().index);
       start_ = i_;
       has_ = false;
       i_ = start_ + 1;
@@ -971,7 +1057,11 @@ void SegmentStream::RunHeuristic(const std::vector<Pivot> &s, bool fresh)
     }
     if (BrokenByProtect(dir, s[protect_], s[i_]))
     {
-      if (out_.back().index != s[candidate_].index) out_.push_back(s[candidate_]);
+      if (out_.back().index != s[candidate_].index)
+      {
+        out_.push_back(s[candidate_]);
+        PushEvidence(evidences_, out_.size(), out_.back().index, dir, SegmentBreakReason::Heuristic);
+      }
       start_ = candidate_;
       has_ = false;
       i_ = start_ + 1;
@@ -981,7 +1071,12 @@ void SegmentStream::RunHeuristic(const std::vector<Pivot> &s, bool fresh)
     i_++;
   }
   horizon_.Bound();
-  if (has_ && out_.back().index != s[candidate_].index) out_.push_back(s[candidate_]);
+  if (has_ && out_.back().index != s[candidate_].index)
+  {
+    int dir = s[start_].kind == Kind::Bottom ? 1 : -1;
+    out_.push_back(s[candidate_]);
+    PushEvidence(evidences_, out_.size(), out_.back().index, dir, SegmentBreakReason::Heuristic);
+  }
 }
 
 std::vector<Pivot> SegmentPivotsHeuristic(const std::vector<Pivot> &s)
@@ -1013,6 +1108,46 @@ int DisplayPivotIndex(const Pivot &pivot, const LevelConfig &config)
     if (config.projection.segmentBoundary == SegmentEnd::Last && pivot.lastFeatureIndex >= 0) return pivot.lastFeatureIndex;
   }
   return pivot.index;
+}
+
+VirtualTail ComputeVirtualTail(const Series &s, const std::vector<Pivot> &pivots)
+{
+  VirtualTail tail;
+  if (pivots.empty() || s.Size() <= 0) return tail;
+  const Pivot &last = pivots.back();
+  int start = last.index + 1;
+  if (start < 0) start = 0;
+  if (start >= s.Size()) return tail;
+  bool up = last.kind == Kind::Bottom;
+  float bestPrice = up ? last.low : last.high;
+  int bestIndex = -1;
+  for (int i = start; i < s.Size(); ++i)
+  {
+    float price = up ? s.high[static_cast<std::size_t>(i)] : s.low[static_cast<std::size_t>(i)];
+    if (up)
+    {
+      if (price > last.low && (bestIndex < 0 || price >= bestPrice))
+      {
+        bestPrice = price;
+        bestIndex = i;
+      }
+    }
+    else
+    {
+      if (price < last.high && (bestIndex < 0 || price <= bestPrice))
+      {
+        bestPrice = price;
+        bestIndex = i;
+      }
+    }
+  }
+  if (bestIndex < 0) return tail;
+  tail.valid = true;
+  tail.fromPivot = static_cast<int>(pivots.size()) - 1;
+  tail.toIndex = bestIndex;
+  tail.kind = up ? Kind::Top : Kind::Bottom;
+  tail.price = bestPrice;
+  return tail;
 }
 
 std::vector<Pivot> BuildPivots(const std::vector<Fractal> &fractals, const LevelConfig &c, const Series *source)

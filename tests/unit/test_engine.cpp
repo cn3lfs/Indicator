@@ -3,8 +3,11 @@
 #include "check.h"
 #include "sse_data.h"
 #include "core/engine.h"
+#include "core/morphology.h"
+#include "core/structure.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace
@@ -356,4 +359,249 @@ TEST(FamilyEventsAreCausalOnBothLevels)
       }
     }
   }
+}
+
+namespace
+{
+bool SameFeatureSpanEng(const chan::FeatureSpan &a, const chan::FeatureSpan &b)
+{
+  return a.startPivot == b.startPivot && a.endPivot == b.endPivot && a.startBar == b.startBar &&
+         a.endBar == b.endBar && a.high == b.high && a.low == b.low;
+}
+
+bool SameEvidenceEng(const chan::SegmentEvidence &a, const chan::SegmentEvidence &b)
+{
+  return a.segmentPivot == b.segmentPivot && a.pivotBar == b.pivotBar && a.direction == b.direction &&
+         a.reason == b.reason && a.hasGap == b.hasGap && a.reverseConfirmBar == b.reverseConfirmBar &&
+         SameFeatureSpanEng(a.e1, b.e1) && SameFeatureSpanEng(a.e2, b.e2) && SameFeatureSpanEng(a.e3, b.e3);
+}
+
+bool SameCenterEng(const chan::Center &a, const chan::Center &b)
+{
+  return a.firstPivot == b.firstPivot && a.lastPivot == b.lastPivot && a.start == b.start && a.end == b.end &&
+         a.zg == b.zg && a.zd == b.zd && a.gg == b.gg && a.dd == b.dd && a.direction == b.direction;
+}
+
+bool SameAnalysisFull(const chan::Analysis &a, const chan::Analysis &b)
+{
+  if (a.snapshot.pivots.size() != b.snapshot.pivots.size()) return false;
+  for (std::size_t i = 0; i < a.snapshot.pivots.size(); ++i)
+  {
+    const auto &x = a.snapshot.pivots[i], &y = b.snapshot.pivots[i];
+    if (x.index != y.index || x.kind != y.kind || x.high != y.high || x.low != y.low || x.fractalAt != y.fractalAt ||
+        x.extensionOnly != y.extensionOnly || x.firstFeatureIndex != y.firstFeatureIndex ||
+        x.lastFeatureIndex != y.lastFeatureIndex || x.energy != y.energy || x.energyRed != y.energyRed ||
+        x.energyGreen != y.energyGreen || x.dif != y.dif || x.dea != y.dea)
+      return false;
+  }
+  if (a.snapshot.centers.size() != b.snapshot.centers.size()) return false;
+  for (std::size_t i = 0; i < a.snapshot.centers.size(); ++i)
+    if (!SameCenterEng(a.snapshot.centers[i], b.snapshot.centers[i])) return false;
+
+  if (a.snapshot.movements.size() != b.snapshot.movements.size()) return false;
+  for (std::size_t i = 0; i < a.snapshot.movements.size(); ++i)
+  {
+    const auto &x = a.snapshot.movements[i], &y = b.snapshot.movements[i];
+    if (x.type != y.type || x.firstCenter != y.firstCenter || x.lastCenter != y.lastCenter || x.start != y.start ||
+        x.end != y.end)
+      return false;
+  }
+  if (a.snapshot.breakouts.size() != b.snapshot.breakouts.size()) return false;
+  for (std::size_t i = 0; i < a.snapshot.breakouts.size(); ++i)
+  {
+    const auto &x = a.snapshot.breakouts[i], &y = b.snapshot.breakouts[i];
+    if (x.center != y.center || x.direction != y.direction || x.leavePivot != y.leavePivot ||
+        x.retestPivot != y.retestPivot || x.third != y.third || x.divergence.holds != y.divergence.holds)
+      return false;
+  }
+  std::vector<chan::SignalEvent> as, bs;
+  for (const auto &s : a.snapshot.signals) as.push_back({0, s, false});
+  for (const auto &s : b.snapshot.signals) bs.push_back({0, s, false});
+  if (!Same(as, bs)) return false;
+  if (!Same(a.events, b.events)) return false;
+  if (a.pivotFinalAt != b.pivotFinalAt || a.centerFinalAt != b.centerFinalAt ||
+      a.movementFinalAt != b.movementFinalAt || a.breakoutFinalAt != b.breakoutFinalAt)
+    return false;
+  if (a.instantWarning != b.instantWarning) return false;
+  if (a.segmentEvidences.size() != b.segmentEvidences.size()) return false;
+  for (std::size_t i = 0; i < a.segmentEvidences.size(); ++i)
+    if (!SameEvidenceEng(a.segmentEvidences[i], b.segmentEvidences[i])) return false;
+  if (!a.inputs || !b.inputs) return false;
+  if (a.inputs->boll.mid != b.inputs->boll.mid || a.inputs->boll.upper != b.inputs->boll.upper ||
+      a.inputs->boll.lower != b.inputs->boll.lower)
+    return false;
+  return true;
+}
+
+bool SameFamilyFull(const chan::FamilyAnalysis &a, const chan::FamilyAnalysis &b)
+{
+  return SameAnalysisFull(a.levels[0], b.levels[0]) && SameAnalysisFull(a.levels[1], b.levels[1]);
+}
+}  // namespace
+
+// 有状态流式增量会话（第62/90课严格因果）：逐根 PushClosedBar 与全量 AnalyzeFamily 完全一致，
+// 且期间任意极端/正常 PreviewOpenBar 与 AnalyzeFamily(closed+open) 完全一致并绝不污染闭合态。
+TEST(LiveSessionMatchesBatchAndPreviewIsIsolated)
+{
+  struct CaseCfg
+  {
+    const char *name;
+    chan::AnalysisConfig config;
+    int bars;
+  };
+  std::vector<CaseCfg> cases;
+
+  // 1. 默认严格笔 + 特征序列线段（全量 SSE 2038 根）
+  cases.push_back({"default-strict", chan::AnalysisConfig{}, SSE_DAILY_COUNT});
+
+  // 2. 笔中枢服从父线段（scoped）+ 快速发布（early）
+  {
+    chan::AnalysisConfig c;
+    c.center.strokeFormation = chan::CenterFormation::Segment;
+    c.signals.publication = chan::SignalPublication::Early;
+    cases.push_back({"scoped-early", c, 700});
+  }
+
+  // 3. 合并K线包络（bounded）
+  {
+    chan::AnalysisConfig c;
+    c.stroke.endpoint = chan::StrokeEnd::Bounded;
+    cases.push_back({"bounded", c, 600});
+  }
+
+  // 4. 次高低补选（second）+ 缺口计作一根（AsBar）+ 连续合并线段
+  {
+    chan::AnalysisConfig c;
+    c.stroke.rule = chan::StrokeRule::New;
+    c.stroke.endpoint = chan::StrokeEnd::Second;
+    c.stroke.gap = chan::GapRule::AsBar;
+    c.segment.method = chan::SegmentMethod::FeatureMerged;
+    cases.push_back({"second-gap-merged", c, 500});
+  }
+
+  // 5. 启发式线段 + 起点被破一笔成段
+  {
+    chan::AnalysisConfig c;
+    c.segment.method = chan::SegmentMethod::Heuristic;
+    c.segment.startBreak = chan::SegmentStartBreak::Stroke;
+    cases.push_back({"heuristic-stroke-break", c, 600});
+  }
+
+  int totalPreviews = 0;
+  for (const CaseCfg &tc : cases)
+  {
+    chan::Series full = chan::Series::FromRaw(tc.bars, SSE_DAILY_HIGH, SSE_DAILY_LOW, SSE_DAILY_CLOSE, SSE_DAILY_VOLUME);
+    chan::LiveSession session(tc.config);
+
+    for (int i = 0; i < tc.bars; ++i)
+    {
+      std::size_t idx = static_cast<std::size_t>(i);
+      session.PushClosedBar(full.high[idx], full.low[idx], full.close[idx], full.volume[idx]);
+      CHECK(session.Size() == i + 1);
+
+      // 每隔若干根执行正常波动、极端拉升与极端砸盘三次只读预览
+      if (i >= 45 && (i % 137 == 0 || i == tc.bars - 2))
+      {
+        chan::FamilyAnalysis beforeClosed = session.BuildClosed();
+        float bh = full.high[idx], bl = full.low[idx], bc = full.close[idx], bv = full.volume[idx];
+        struct OpenBar { float h, l, c, v; };
+        OpenBar probes[3] = {
+            {bh * 1.005f, bl * 0.995f, bc, bv},
+            {bh * 1.25f, bl * 1.02f, bh * 1.22f, bv * 3.0f},
+            {bh * 0.98f, bl * 0.75f, bl * 0.78f, bv * 3.0f},
+        };
+        for (const OpenBar &ob : probes)
+        {
+          float clampedC = std::min(std::max(ob.c, ob.l), ob.h);
+          chan::FamilyAnalysis preview = session.PreviewOpenBar(ob.h, ob.l, clampedC, ob.v);
+          chan::Series extended = session.ClosedSeries();
+          extended.high.push_back(ob.h);
+          extended.low.push_back(ob.l);
+          extended.close.push_back(clampedC);
+          extended.volume.push_back(ob.v);
+          chan::FamilyAnalysis expected = chan::AnalyzeFamily(extended, tc.config);
+          bool previewOk = SameFamilyFull(preview, expected);
+          if (!previewOk) std::printf("  LiveSession preview mismatch: %s bar=%d\n", tc.name, i);
+          CHECK(previewOk);
+          ++totalPreviews;
+        }
+        chan::FamilyAnalysis afterClosed = session.BuildClosed();
+        CHECK(SameFamilyFull(beforeClosed, afterClosed));
+      }
+    }
+
+    chan::FamilyAnalysis closedFinal = session.BuildClosed();
+    chan::FamilyAnalysis batchFinal = chan::AnalyzeFamily(full, tc.config);
+    bool finalOk = SameFamilyFull(closedFinal, batchFinal);
+    if (!finalOk) std::printf("  LiveSession final mismatch: %s\n", tc.name);
+    CHECK(finalOk);
+  }
+  CHECK(totalPreviews >= 45);
+}
+
+// 第17/18课：CenterStream::UpdateScoped 增量检查点续算与全量重建等价且满足严格前缀因果性
+TEST(CenterStreamUpdateScopedCheckpointMatchesBatchAndIsCausal)
+{
+  chan::Series s = chan::Series::FromRaw(SSE_DAILY_COUNT, SSE_DAILY_HIGH, SSE_DAILY_LOW, SSE_DAILY_CLOSE, SSE_DAILY_VOLUME);
+  std::vector<chan::Fractal> fractals = chan::DetectFractals(chan::MergeBars(s));
+  int stepsChecked = 0;
+  int causalCentersChecked = 0;
+
+  for (chan::SegmentMethod method : {chan::SegmentMethod::Feature, chan::SegmentMethod::Heuristic})
+  {
+    chan::LevelConfig lc;
+    lc.analysis.segment.method = method;
+    lc.analysis.center.strokeFormation = chan::CenterFormation::Segment;
+
+    // 先跑出全量基准中枢，供前缀因果校验
+    std::vector<chan::Pivot> allStrokes = chan::StrokePivots(chan::BuildStrokeEnds(fractals, lc, &s));
+    std::vector<chan::Pivot> allSegments = chan::SegmentPivots(allStrokes, lc.analysis.segment);
+    std::vector<chan::Center> allCenters = chan::BuildCentersInSegments(allStrokes, allSegments);
+    REQUIRE(!allCenters.empty());
+
+    chan::StrokeStream strokeStream(fractals, lc, &s);
+    chan::SegmentStream segStream(lc.analysis.segment);
+    chan::CenterStream incCenters;
+    std::vector<chan::Pivot> strokePivots;
+
+    for (std::size_t k = 0; k < fractals.size(); ++k)
+    {
+      int dirty = strokeStream.Add(k);
+      if (dirty < 0) continue;
+      std::vector<chan::Pivot> cur = chan::StrokePivots(strokeStream.Ends());
+      std::size_t from = strokePivots.empty() ? 0 : static_cast<std::size_t>(dirty);
+      strokePivots = std::move(cur);
+      segStream.Update(strokePivots, from);
+
+      std::size_t strokeFinal = strokeStream.FinalCount();
+      std::size_t segFinal = segStream.FinalCount(strokeFinal);
+      int finalBar = segFinal >= 2 ? segStream.Pivots()[segFinal - 1].index : -1;
+      auto scopes = chan::CenterScopes(strokePivots, segStream.Pivots());
+      for (auto &scope : scopes)
+        if (scope.closed) scope.boundary = segStream.HorizonAfter(scope.segment + 1);
+
+      incCenters.UpdateScoped(strokePivots, scopes, from, finalBar);
+
+      // 与同一步空状态全量重建比对
+      chan::CenterStream batchCenters;
+      batchCenters.UpdateScoped(strokePivots, scopes, finalBar);
+      REQUIRE(incCenters.Centers().size() == batchCenters.Centers().size());
+      for (std::size_t i = 0; i < batchCenters.Centers().size(); ++i)
+        CHECK(SameCenterEng(incCenters.Centers()[i], batchCenters.Centers()[i]));
+      std::size_t incFinal = incCenters.FinalCount(strokeFinal);
+      std::size_t batchFinal = batchCenters.FinalCount(strokeFinal);
+      CHECK(incFinal == batchFinal);
+
+      // 严格前缀因果：已定型中枢与全量结果逐字段一致
+      for (std::size_t i = 0; i < incFinal; ++i)
+      {
+        REQUIRE(i < allCenters.size());
+        CHECK(SameCenterEng(incCenters.Centers()[i], allCenters[i]));
+        ++causalCentersChecked;
+      }
+      ++stepsChecked;
+    }
+  }
+  CHECK(stepsChecked > 200);
+  CHECK(causalCentersChecked > 200);
 }

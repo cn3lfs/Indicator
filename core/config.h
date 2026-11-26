@@ -93,9 +93,11 @@ struct OutputSelection
   bool events = true;
   bool recursion = true;
   bool nested = true;
+  bool debug = false;   // 调试透视（合并K线、分型、特征序列证据与末端只读虚笔），默认关闭。
   bool operator==(const OutputSelection &o) const
   {
-    return levels == o.levels && events == o.events && recursion == o.recursion && nested == o.nested;
+    return levels == o.levels && events == o.events && recursion == o.recursion &&
+           nested == o.nested && debug == o.debug;
   }
 };
 

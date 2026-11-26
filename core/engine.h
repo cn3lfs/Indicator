@@ -27,12 +27,13 @@ struct Snapshot
   std::vector<Signal> signals;
 };
 
-// 两级共同的包含处理、真实分型、均线与MACD表；同一族只有一份不可变数据。
+// 两级共同的包含处理、真实分型、均线、布林带与MACD表；同一族只有一份不可变数据。
 struct SharedAnalysisInputs
 {
   std::vector<MergedBar> bars;
   std::vector<Fractal> fractals;
   MovingAverages ma;
+  Bollinger boll;
   EnergyTables energy;
 };
 
@@ -53,11 +54,36 @@ struct Analysis
   // 即时背驰预警（第24课，逐根、当下可知）：当前未完成段自最后端点起创新极值且相对前一同向段背驰时，
   // 向上段为 +1（见顶预警）、向下段为 -1（见底预警），否则 0
   std::vector<int8_t> instantWarning;
+
+  // 线段转折点的特征序列调试证据（第67/71课，纯只读；启用线段流时填充）
+  std::vector<SegmentEvidence> segmentEvidences;
 };
 
 struct FamilyAnalysis
 {
   std::array<Analysis,2> levels;
+};
+
+// 有状态流式增量会话：闭合K线逐根推进且与全量 AnalyzeFamily 逐字段等价；
+// 未闭合K线只读预览绝不污染闭合态（第62/90课严格因果）。
+class LiveSession
+{
+public:
+  explicit LiveSession(const AnalysisConfig &config);
+  ~LiveSession();
+  LiveSession(LiveSession &&) noexcept;
+  LiveSession &operator=(LiveSession &&) noexcept;
+
+  void PushClosedBar(float high, float low, float close, float volume);
+  int Size() const;
+  const AnalysisConfig &Config() const;
+  const Series &ClosedSeries() const;
+  FamilyAnalysis BuildClosed() const;
+  FamilyAnalysis PreviewOpenBar(float high, float low, float close, float volume) const;
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 // 单次推进：共享笔与线段流，每级独立维护中枢/走势/信号/定型。

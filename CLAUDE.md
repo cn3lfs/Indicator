@@ -58,13 +58,13 @@ cd D:/github/czsc-tdx
   （曾因 `thread_local std::string` 发生）。改动 `adapter/` 后，用 x64 程序 LoadLibrary 加载 `build/CZSC64.dll`
   调一次 `czsc_build` 并正常退出，作为发布前冒烟检查。
 
-## 结构化接口（adapter/czsc_api.h，api v22）
+## 结构化接口（adapter/czsc_api.h，api v23）
 
-v20按需求断代（v22末尾加segmentStartBreak，36字节）：czsc_config为分析配置，outputs选择表，czsc_projection为12字节显示投影。
-czsc_build一次构建两级；czsc_level_*显式level=0笔级/1线段级，nested直接从同一快照读取。
-czsc_config_default/validate/id/parse与fields/choices/rules提供规范身份、中文错误和依赖自描述。
+v20按需求断代（v22末尾加segmentStartBreak，36字节；v23新增调试表、高层递归信号、增量会话与错误码）：czsc_config为分析配置，outputs选择表（含默认关闭的CZSC_OUTPUT_DEBUG=32），czsc_projection为12字节显示投影。
+czsc_build一次构建两级；czsc_level_*显式level=0笔级/1线段级，nested直接从同一快照读取；czsc_session_*提供有状态逐根推进与盘中未闭合K线局部预览。
+czsc_config_default/validate/id/parse与fields/choices/rules提供规范身份、中文错误（czsc_last_error_code）和依赖自描述。
 删除旧整数配置与单级C入口；一次映射仅在migration/与测试工具中，不导出DLL。
-业务行布局保留v10，extremeIndex为分析端点，index/price为投影；投影不改事件和递归。
+v23在czsc_center末尾追加9段延伸升级与扩展簇只读分组（68字节），在czsc_bar末尾追加第90课因果BOLL（52字节）；其余业务行保持原有布局，extremeIndex为分析端点，index/price为投影；投影不改事件和递归。
 旧v10字节冻结基线已删除；口径以原文为准，改口径后人工核对并更新golden/fixtures，不为旧输出让步。
 czsc_build_commit()由Makefile写入；发布先提交后make release，并用Win64真实加载冒烟。
 

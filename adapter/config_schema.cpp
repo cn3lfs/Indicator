@@ -27,6 +27,7 @@ extern "C" int32_t czsc_config_fields(czsc_config_field *out, int32_t cap)
     {sizeof(czsc_config_field),"outputs.events","事件流",1,0,1,0,0,0},
     {sizeof(czsc_config_field),"outputs.recursion","递归表",1,0,1,0,0,0},
     {sizeof(czsc_config_field),"outputs.nested","区间套",1,0,1,0,0,0},
+    {sizeof(czsc_config_field),"outputs.debug","调试表",1,0,0,0,0,0},
     {sizeof(czsc_config_field),"projection.segmentBoundary","线段分界点",2,0,0,0,0,0},
     {sizeof(czsc_config_field),"projection.centerBox","中枢框",2,0,1,0,0,0},
   };
@@ -70,6 +71,8 @@ extern "C" int32_t czsc_config_choices(czsc_config_choice *out, int32_t cap)
     {sizeof(czsc_config_choice),"outputs.recursion",1,"outputs.recursion.on","开启","",0,"输出选择，不改变结构或信号判断。"},
     {sizeof(czsc_config_choice),"outputs.nested",0,"outputs.nested.off","关闭","",0,"输出选择，不改变结构或信号判断。"},
     {sizeof(czsc_config_choice),"outputs.nested",1,"outputs.nested.on","开启","",0,"输出选择，不改变结构或信号判断。"},
+    {sizeof(czsc_config_choice),"outputs.debug",0,"outputs.debug.off","关闭","",0,"输出选择，默认关闭；开启后导出合并K线、分型与特征序列调试表，不改变结构或信号判断。"},
+    {sizeof(czsc_config_choice),"outputs.debug",1,"outputs.debug.on","开启","",0,"输出选择，默认关闭；开启后导出合并K线、分型与特征序列调试表，不改变结构或信号判断。"},
   };
   return Copy(out,cap,rows);
 }

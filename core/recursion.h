@@ -19,6 +19,10 @@ struct RecursiveLevel
   std::vector<Movement> movements;
   std::vector<int> movementFinalAt;
   std::vector<int> boundaries;         // 走势 m 的起止为 pivots[boundaries[m]] → pivots[boundaries[m+1]]（端点下标）
+  // R4：高层递归（level >= 1）背驰与买卖点（第17/24课同构递归）
+  std::vector<Breakout> breakouts;
+  std::vector<Signal> signals;
+  std::vector<int> signalFinalAt;      // 信号定型K线（其依赖端点/中枢/走势均定型），未定型 -1
 };
 
 // 相邻走势的分界端点下标（口径见 Boundaries）：走势 m 为 [b[m], b[m+1]]，最后一个暂止于最后端点

@@ -1,4 +1,5 @@
 {缠论主图：笔、线段、中枢、当下买卖点（信号当下可知，结构随数据更新）。预设0笔、1线段、2所属线段中枢与快速信号}
+DBG:=0; { 调试开关：0关闭 / 1合并K线+分型 / 2特征序列+定型+虚笔+9段 / 3全部；可删此行在通达信参数栏建参数 DBG(0,3,0) }
 XC:=TDXDLL1(40,C,V,0);          { 注册真实收盘价/成交量：MACD 背驰改用真实收盘价 }
 BI:=TDXDLL1(1,H,L,0);           { 笔端点：顶 1 / 底 -1 }
 SEG:=TDXDLL1(1,H,L,1);       { 线段端点：特征序列法 }
@@ -6,6 +7,15 @@ ZG:=TDXDLL1(2,H,L,2);           { 笔中枢上沿 }
 ZD:=TDXDLL1(3,H,L,2);           { 笔中枢下沿 }
 BS:=TDXDLL1(41,H,L,2);           { 快速买卖点：分型确认即提示，后续可失效 }
 ST:=TDXDLL1(43,H,L,2);          { 买卖点端点分型极值失效价 }
+MH:=TDXDLL1(50,H,L,0);          { 调试：合并K线上沿 }
+ML:=TDXDLL1(51,H,L,0);          { 调试：合并K线下沿 }
+FX:=TDXDLL1(52,H,L,0);          { 调试：分型极值±1/成立±2 }
+EC:=TDXDLL1(53,H,L,1);          { 调试：线段特征序列转折码 }
+EH:=TDXDLL1(54,H,L,1);          { 调试：特征序列元素上沿 }
+EL:=TDXDLL1(55,H,L,1);          { 调试：特征序列元素下沿 }
+PF:=TDXDLL1(56,H,L,0);          { 调试：笔端点定型状态 +1/-1 }
+VT:=TDXDLL1(57,H,L,0);          { 调试：末端只读预览虚笔 ±1/±2 }
+CU:=TDXDLL1(58,H,L,2);          { 调试：中枢延伸满9段升级 ±9 }
 
 { 笔（黄细线）与线段（红粗线） }
 DRAWLINE(BI=-1,L,BI=1,H,0),COLORYELLOW,LINETHICK1;
@@ -28,3 +38,20 @@ DRAWTEXT(BS=13,H,'三卖'),COLORGREEN;
 
 买点失效价:IF(BS>=1 AND BS<=3,ST,DRAWNULL),POINTDOT,COLORRED;
 卖点失效价:IF(BS>=11 AND BS<=13,ST,DRAWNULL),POINTDOT,COLORGREEN;
+
+{ 调试透视图层（DBG=0 默认全关，不改变主图视觉；变量名保持2~3字母避免超长） }
+DM:=DBG=1 OR DBG=3;
+DS:=DBG=2 OR DBG=3;
+STICKLINE(DM AND MH>0,MH,ML,3,1),COLORCYAN;
+DRAWTEXT(DM AND FX=1,H*1.003,'顶'),COLORCYAN;
+DRAWTEXT(DM AND FX=-1,L*0.997,'底'),COLORCYAN;
+DRAWTEXT(DM AND (FX=2 OR FX=-2),IF(FX=2,H*1.006,L*0.994),'成'),COLORGRAY;
+STICKLINE(DS AND EH>0,EH,EL,2,1),COLORBLUE;
+DRAWTEXT(DS AND (EC=1 OR EC=-1),IF(EC>0,H*1.008,L*0.992),'无缺'),COLORWHITE;
+DRAWTEXT(DS AND (EC=2 OR EC=-2),IF(EC>0,H*1.008,L*0.992),'缺确'),COLORYELLOW;
+DRAWTEXT(DS AND (EC=3 OR EC=-3),IF(EC>0,H*1.008,L*0.992),'破起'),COLORMAGENTA;
+DRAWTEXT(DS AND (EC=21 OR EC=-21),IF(EC>0,H*1.012,L*0.988),'反确'),COLORCYAN;
+DRAWTEXT(DS AND PF=-1,IF(BI=1,H*1.004,L*0.996),'未定'),COLORGRAY;
+DRAWLINE(DS AND VT=1,L,DS AND VT=2,H,0),COLORYELLOW,DOTLINE;
+DRAWLINE(DS AND VT=-1,H,DS AND VT=-2,L,0),COLORYELLOW,DOTLINE;
+DRAWTEXT(DS AND (CU=9 OR CU=-9),IF(CU>0,H*1.01,L*0.99),'9段'),COLORMAGENTA;

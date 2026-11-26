@@ -579,3 +579,259 @@ TEST(SegmentConfirmedBoundaryIsNotRevertedByStroke)
   CHECK((heuristic({100,80,90,70,85,60,75,65,95,50,58,40,48,35}) == std::vector<int>{0, 5, 8, 13}));
   CHECK((heuristic({1590,1405,1500,1270,1355,1285,1580,1400,1495,1250,2255,2000,2200,1900}) == std::vector<int>{0, 3, 6, 9, 12}));
 }
+
+namespace
+{
+bool SameFeatureSpan(const FeatureSpan &a, const FeatureSpan &b)
+{
+  return a.startPivot == b.startPivot && a.endPivot == b.endPivot && a.startBar == b.startBar &&
+         a.endBar == b.endBar && a.high == b.high && a.low == b.low;
+}
+
+bool SameEvidence(const SegmentEvidence &a, const SegmentEvidence &b)
+{
+  return a.segmentPivot == b.segmentPivot && a.pivotBar == b.pivotBar && a.direction == b.direction &&
+         a.reason == b.reason && a.hasGap == b.hasGap && a.reverseConfirmBar == b.reverseConfirmBar &&
+         SameFeatureSpan(a.e1, b.e1) && SameFeatureSpan(a.e2, b.e2) && SameFeatureSpan(a.e3, b.e3);
+}
+
+bool ValidFeatureSpan(const FeatureSpan &s)
+{
+  return s.startPivot >= 0 && s.endPivot >= s.startPivot && s.startBar >= 0 && s.endBar >= s.startBar &&
+         s.high >= s.low;
+}
+}  // namespace
+
+// 第67/71课：特征序列转折证据（无缺口、有缺口反向分型确认、起点被破保留、启发式）及增量/批量一致性
+TEST(SegmentEvidencesCoverAllReasonsAndMatchIncremental)
+{
+  auto makePivots = [](std::vector<float> prices, bool topFirst) {
+    std::vector<Pivot> out;
+    for (std::size_t i = 0; i < prices.size(); ++i)
+    {
+      Pivot p;
+      p.index = static_cast<int>(i) * 5;
+      p.fractalAt = p.index + 1;
+      p.kind = (i % 2 == 0) == topFirst ? Kind::Top : Kind::Bottom;
+      p.high = p.low = prices[i];
+      out.push_back(p);
+    }
+    return out;
+  };
+
+  // 1. 第67课第一种情况：特征序列无缺口转折（e1/e2/e3 非空，hasGap=false）
+  {
+    std::vector<Pivot> strokes = makePivots({0, 10, 5, 15, 7, 12, 4, 11, 3}, false);
+    SegmentStream st({SegmentMethod::Feature, SegmentStartBreak::Keep});
+    st.Update(strokes, 0);
+    REQUIRE(st.Pivots().size() >= 2);
+    REQUIRE(!st.Evidences().empty());
+    const SegmentEvidence &ev = st.Evidences()[0];
+    CHECK(ev.segmentPivot == 1);
+    CHECK(ev.pivotBar == st.Pivots()[1].index);
+    CHECK(ev.direction == 1);
+    CHECK(ev.reason == SegmentBreakReason::FeatureNoGap);
+    CHECK(!ev.hasGap);
+    CHECK(ev.reverseConfirmBar == -1);
+    CHECK(ValidFeatureSpan(ev.e1));
+    CHECK(ValidFeatureSpan(ev.e2));
+    CHECK(ValidFeatureSpan(ev.e3));
+  }
+
+  // 2. 第67课第二种情况：有缺口且由反向特征序列分型确认（hasGap=true，reverseConfirmBar>=0）
+  {
+    std::vector<Pivot> strokes =
+        makePivots({1590, 1405, 1500, 1270, 1355, 1285, 1580, 1400, 1495, 1250, 2255, 2000, 2200, 1900}, true);
+    SegmentStream st({SegmentMethod::Feature, SegmentStartBreak::Keep});
+    st.Update(strokes, 0);
+    REQUIRE(st.Pivots().size() >= 4);
+    REQUIRE(st.Evidences().size() >= 2);
+    const SegmentEvidence &gapEv = st.Evidences()[0];
+    CHECK(gapEv.segmentPivot == 1);
+    CHECK(gapEv.pivotBar == strokes[3].index);
+    CHECK(gapEv.direction == -1);
+    CHECK(gapEv.reason == SegmentBreakReason::FeatureGapConfirm);
+    CHECK(gapEv.hasGap);
+    CHECK(gapEv.reverseConfirmBar >= strokes[3].index);
+    CHECK(gapEv.reverseConfirmBar == strokes[9].fractalAt);
+    CHECK(ValidFeatureSpan(gapEv.e1));
+    CHECK(ValidFeatureSpan(gapEv.e2));
+    CHECK(ValidFeatureSpan(gapEv.e3));
+    // 紧接着 1250 跌破已确认分界点 1270：第64/71课起点被破不回改，在 1580 收段
+    const SegmentEvidence &keepEv = st.Evidences()[1];
+    CHECK(keepEv.segmentPivot == 2);
+    CHECK(keepEv.pivotBar == strokes[6].index);
+    CHECK(keepEv.direction == 1);
+    CHECK(keepEv.reason == SegmentBreakReason::StartBreakKeep);
+  }
+
+  // 3. 起点被破三种模式（Keep / Revise / Stroke）证据核验
+  {
+    // 5(60) 为已确认分界点，向上三笔至 8(95) 后 9(50) 直接跌破 60 且尚无第三特征元素：Keep 在 8(95) 收段
+    std::vector<Pivot> keepStrokes = makePivots({100, 80, 90, 70, 85, 60, 75, 65, 95, 50}, true);
+    SegmentStream keepSt({SegmentMethod::Feature, SegmentStartBreak::Keep});
+    keepSt.Update(keepStrokes, 0);
+    bool hasKeep = false;
+    for (const SegmentEvidence &ev : keepSt.Evidences())
+      if (ev.reason == SegmentBreakReason::StartBreakKeep) hasKeep = true;
+    CHECK(hasKeep);
+
+    std::vector<Pivot> strokes = makePivots({100, 80, 90, 70, 85, 60, 75, 65, 95, 50, 99, 70, 80, 60, 75}, true);
+    SegmentStream reviseSt({SegmentMethod::Feature, SegmentStartBreak::Revise});
+    reviseSt.Update(strokes, 0);
+    bool hasRevise = false;
+    for (const SegmentEvidence &ev : reviseSt.Evidences())
+      if (ev.reason == SegmentBreakReason::StartBreakRevise) hasRevise = true;
+    CHECK(hasRevise);
+
+    SegmentStream strokeSt({SegmentMethod::Feature, SegmentStartBreak::Stroke});
+    strokeSt.Update(strokes, 0);
+    bool hasStrokeBreak = false;
+    for (const SegmentEvidence &ev : strokeSt.Evidences())
+      if (ev.reason == SegmentBreakReason::StartBreakStroke) hasStrokeBreak = true;
+    CHECK(hasStrokeBreak);
+  }
+
+  // 4. 保护点启发式确认证据（Heuristic）
+  {
+    std::vector<Pivot> strokes = makePivots({0, 10, 5, 15, 7, 12, 4, 11, 3}, false);
+    SegmentStream st({SegmentMethod::Heuristic, SegmentStartBreak::Keep});
+    st.Update(strokes, 0);
+    REQUIRE(!st.Evidences().empty());
+    bool hasHeuristic = false;
+    for (const SegmentEvidence &ev : st.Evidences())
+    {
+      CHECK(ev.segmentPivot >= 1 && ev.segmentPivot < static_cast<int>(st.Pivots().size()));
+      CHECK(ev.pivotBar == st.Pivots()[static_cast<std::size_t>(ev.segmentPivot)].index);
+      if (ev.reason == SegmentBreakReason::Heuristic) hasHeuristic = true;
+    }
+    CHECK(hasHeuristic);
+  }
+
+  // 5. 上证日线真实样本：逐分型增量推进后的 Evidences() 与批量 Update(strokes, 0) 完全一致
+  {
+    Series s = Sse();
+    std::vector<Fractal> fractals = DetectFractals(MergeBars(s));
+    for (SegmentMethod method : {SegmentMethod::Feature, SegmentMethod::Heuristic, SegmentMethod::FeatureMerged})
+    {
+      LevelConfig lc;
+      lc.analysis.segment.method = method;
+      StrokeStream strokeStream(fractals, lc, &s);
+      SegmentStream incSeg(lc.analysis.segment);
+      std::vector<Pivot> strokePivots;
+      for (std::size_t k = 0; k < fractals.size(); ++k)
+      {
+        int dirty = strokeStream.Add(k);
+        if (dirty < 0) continue;
+        std::vector<Pivot> cur = StrokePivots(strokeStream.Ends());
+        std::size_t updateFrom = strokePivots.empty() ? 0 : static_cast<std::size_t>(dirty);
+        strokePivots = std::move(cur);
+        incSeg.Update(strokePivots, updateFrom);
+      }
+
+      SegmentStream batchSeg(lc.analysis.segment);
+      batchSeg.Update(strokePivots, 0);
+      REQUIRE(incSeg.Pivots().size() == batchSeg.Pivots().size());
+      REQUIRE(incSeg.Evidences().size() == batchSeg.Evidences().size());
+      CHECK(!batchSeg.Evidences().empty());
+      for (std::size_t i = 0; i < batchSeg.Evidences().size(); ++i)
+      {
+        const SegmentEvidence &a = incSeg.Evidences()[i];
+        const SegmentEvidence &b = batchSeg.Evidences()[i];
+        if (method != SegmentMethod::FeatureMerged)
+        {
+          CHECK(SameEvidence(a, b));
+        }
+        else
+        {
+          // FeatureMerged 社区连续合并口径中反向分型第三元素可能随后续包含笔延伸 outer，其余全部证据字段严格一致
+          CHECK(a.segmentPivot == b.segmentPivot && a.pivotBar == b.pivotBar && a.direction == b.direction &&
+                a.reason == b.reason && a.hasGap == b.hasGap &&
+                SameFeatureSpan(a.e1, b.e1) && SameFeatureSpan(a.e2, b.e2) && SameFeatureSpan(a.e3, b.e3));
+          if (b.hasGap) CHECK(a.reverseConfirmBar >= 0 && b.reverseConfirmBar >= 0);
+        }
+        int sp = b.segmentPivot;
+        REQUIRE(sp >= 0 && static_cast<std::size_t>(sp) < batchSeg.Pivots().size());
+        CHECK(b.pivotBar == batchSeg.Pivots()[static_cast<std::size_t>(sp)].index);
+      }
+    }
+  }
+}
+
+// 只读末端预览虚笔（纯显示投影，绝不修改核心 pivots）
+TEST(ComputeVirtualTailHandlesUpDownAndNoExceedWithoutMutatingPivots)
+{
+  auto makeSeries = [](std::vector<float> highs, std::vector<float> lows) {
+    Series s;
+    s.high = std::move(highs);
+    s.low = std::move(lows);
+    return s;
+  };
+
+  // 空端点表或最后端点位于末根 K 线时无效
+  {
+    Series s = makeSeries({10, 12, 11}, {8, 9, 7});
+    std::vector<Pivot> empty;
+    CHECK(!ComputeVirtualTail(s, empty).valid);
+
+    Pivot last;
+    last.kind = Kind::Bottom;
+    last.index = 2;
+    last.high = 11;
+    last.low = 7;
+    std::vector<Pivot> atEnd{last};
+    CHECK(!ComputeVirtualTail(s, atEnd).valid);
+  }
+
+  // 向上末端预览虚笔（末端点为底，后续出现更高高点，等值向后延伸；不修改 pivots）
+  {
+    Series s = makeSeries({20, 15, 12, 14, 18, 16, 18, 15}, {18, 13, 10, 11, 14, 13, 15, 12});
+    Pivot p0, p1;
+    p0.kind = Kind::Top; p0.index = 0; p0.high = 20; p0.low = 18;
+    p1.kind = Kind::Bottom; p1.index = 2; p1.high = 12; p1.low = 10;
+    std::vector<Pivot> pivots{p0, p1};
+    std::vector<Pivot> snapshot = pivots;
+
+    VirtualTail tail = ComputeVirtualTail(s, pivots);
+    CHECK(tail.valid);
+    CHECK(tail.fromPivot == 1);
+    CHECK(tail.toIndex == 6);
+    CHECK(tail.kind == Kind::Top);
+    CHECK(tail.price == 18.0f);
+    // 严格只读：不得改动原端点序列
+    REQUIRE(pivots.size() == snapshot.size());
+    for (std::size_t i = 0; i < pivots.size(); ++i)
+      CHECK(pivots[i].index == snapshot[i].index && pivots[i].kind == snapshot[i].kind &&
+            pivots[i].high == snapshot[i].high && pivots[i].low == snapshot[i].low);
+  }
+
+  // 向下末端预览虚笔（末端点为顶，后续出现更低低点，等值向后延伸）
+  {
+    Series s = makeSeries({12, 16, 22, 20, 18, 17, 19}, {10, 14, 19, 15, 12, 12, 14});
+    Pivot p0, p1;
+    p0.kind = Kind::Bottom; p0.index = 0; p0.high = 12; p0.low = 10;
+    p1.kind = Kind::Top; p1.index = 2; p1.high = 22; p1.low = 19;
+    std::vector<Pivot> pivots{p0, p1};
+
+    VirtualTail tail = ComputeVirtualTail(s, pivots);
+    CHECK(tail.valid);
+    CHECK(tail.fromPivot == 1);
+    CHECK(tail.toIndex == 5);
+    CHECK(tail.kind == Kind::Bottom);
+    CHECK(tail.price == 12.0f);
+    CHECK(pivots.size() == 2);
+  }
+
+  // 无越界场景：底之后所有高点均未严格高于底低点，顶之后所有低点均未严格低于顶高点
+  {
+    Series sUp = makeSeries({15, 12, 10, 9, 10}, {13, 11, 10, 7, 8});
+    Pivot bot;
+    bot.kind = Kind::Bottom; bot.index = 2; bot.high = 10; bot.low = 10;
+    CHECK(!ComputeVirtualTail(sUp, {bot}).valid);
+
+    Series sDown = makeSeries({10, 15, 20, 23, 22}, {8, 12, 18, 20, 21});
+    Pivot top;
+    top.kind = Kind::Top; top.index = 2; top.high = 20; top.low = 18;
+    CHECK(!ComputeVirtualTail(sDown, {top}).valid);
+  }
+}

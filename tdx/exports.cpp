@@ -140,6 +140,34 @@ void WriteEvents(int count, float *out, const std::vector<chan::SignalEvent> &ev
 
 float Code(const chan::Signal &s) { return static_cast<float>(static_cast<int>(s.type)); }
 
+// 线段转折原因映射为通达信调试码（第67/71课）
+int EigenReasonCode(chan::SegmentBreakReason reason)
+{
+  switch (reason)
+  {
+    case chan::SegmentBreakReason::FeatureNoGap: return 1;
+    case chan::SegmentBreakReason::FeatureGapConfirm: return 2;
+    case chan::SegmentBreakReason::StartBreakKeep: return 3;
+    case chan::SegmentBreakReason::StartBreakRevise:
+    case chan::SegmentBreakReason::StartBreakStroke: return 4;
+    case chan::SegmentBreakReason::Heuristic: return 5;
+    case chan::SegmentBreakReason::None: return 0;
+  }
+  return 0;
+}
+
+// 特征序列区间写入辅助：overwrite=false 仅填当前为 0 的空位，overwrite=true 覆盖写入核心元素
+void WriteFeatureSpan(int count, float *out, const chan::FeatureSpan &span, float value, bool overwrite)
+{
+  if (span.startBar < 0 || span.endBar < span.startBar) return;
+  int from = std::max(span.startBar, 0);
+  int to = std::min(span.endBar, count - 1);
+  for (int i = from; i <= to; i++)
+  {
+    if (overwrite || out[i] == 0.0f) out[i] = value;
+  }
+}
+
 }  // namespace
 
 void Pivots(int count, float *out, float *high, float *low, float *config)
@@ -323,6 +351,156 @@ void RegisterCloseVolume(int count, float *out, float *close, float *volume, flo
   }
   if (count <= 0 || out == nullptr) return;
   for (int i = 0; i < count; i++) out[i] = close ? close[i] : 0.0f;  // 透传收盘价，便于公式写成 XC:=TDXDLL1(40,C,V,0)
+}
+
+// 50 调试：被包含合并（last > first）的原始K线区间输出所属合并K线上沿（第62/65课）
+void DebugMergedHigh(int count, float *out, float *high, float *low, float *config)
+{
+  Run(count, out, high, low, config, [&](const Analysis &a, const LevelConfig &) {
+    if (!a.inputs) return;
+    for (const chan::MergedBar &b : a.inputs->bars)
+    {
+      if (b.last <= b.first) continue;
+      for (int i = std::max(b.first, 0); i <= b.last && i < count; i++) out[i] = b.high;
+    }
+  });
+}
+
+// 51 调试：被包含合并（last > first）的原始K线区间输出所属合并K线下沿（第62/65课）
+void DebugMergedLow(int count, float *out, float *high, float *low, float *config)
+{
+  Run(count, out, high, low, config, [&](const Analysis &a, const LevelConfig &) {
+    if (!a.inputs) return;
+    for (const chan::MergedBar &b : a.inputs->bars)
+    {
+      if (b.last <= b.first) continue;
+      for (int i = std::max(b.first, 0); i <= b.last && i < count; i++) out[i] = b.low;
+    }
+  });
+}
+
+// 52 调试：合并分型标注（第62课）。
+// 极值K线（f.index）优先写入 +1（顶）/ -1（底）；成立K线（f.confirmedAt）在与极值不同根且当前槽仍为 0 时
+// 写入 +2（顶成立）/ -2（底成立），防止“前分型右侧首根恰为后一反分型极值”时覆盖顶底标记。
+void DebugFractals(int count, float *out, float *high, float *low, float *config)
+{
+  Run(count, out, high, low, config, [&](const Analysis &a, const LevelConfig &) {
+    if (!a.inputs) return;
+    for (const chan::Fractal &f : a.inputs->fractals)
+    {
+      if (InRange(f.index, count)) out[f.index] = f.kind == chan::Kind::Top ? 1.0f : -1.0f;
+    }
+    for (const chan::Fractal &f : a.inputs->fractals)
+    {
+      if (f.confirmedAt != f.index && InRange(f.confirmedAt, count) && out[f.confirmedAt] == 0.0f)
+      {
+        out[f.confirmedAt] = f.kind == chan::Kind::Top ? 2.0f : -2.0f;
+      }
+    }
+  });
+}
+
+// 53 调试：线段转折点特征序列原因码（第67/71课）。
+// 转折点写入 sign * code（1无缺口/2缺口反确/3起点被破Keep/4 Revise或Stroke/5启发式）；
+// 第二种情况有缺口且存在反向分型确认点时，若目标槽仍为 0，在 reverseConfirmBar 写入 sign * 21。
+void DebugEigenCode(int count, float *out, float *high, float *low, float *config)
+{
+  Run(count, out, high, low, config, [&](const Analysis &a, const LevelConfig &) {
+    for (const chan::SegmentEvidence &ev : a.segmentEvidences)
+    {
+      int code = EigenReasonCode(ev.reason);
+      if (code == 0 || !InRange(ev.pivotBar, count)) continue;
+      float sign = ev.direction >= 0 ? 1.0f : -1.0f;
+      out[ev.pivotBar] = sign * static_cast<float>(code);
+    }
+    for (const chan::SegmentEvidence &ev : a.segmentEvidences)
+    {
+      if (ev.hasGap && ev.reverseConfirmBar >= 0 && InRange(ev.reverseConfirmBar, count) &&
+          out[ev.reverseConfirmBar] == 0.0f)
+      {
+        float sign = ev.direction >= 0 ? 1.0f : -1.0f;
+        out[ev.reverseConfirmBar] = sign * 21.0f;
+      }
+    }
+  });
+}
+
+// 54 调试：线段特征序列元素上沿（第67/71课）。先在空位填 e1/e3，再用核心转折元素 e2 覆盖填入。
+void DebugEigenHigh(int count, float *out, float *high, float *low, float *config)
+{
+  Run(count, out, high, low, config, [&](const Analysis &a, const LevelConfig &) {
+    for (const chan::SegmentEvidence &ev : a.segmentEvidences)
+    {
+      if (ev.e2.startBar < 0) continue;
+      WriteFeatureSpan(count, out, ev.e1, ev.e1.high, false);
+      WriteFeatureSpan(count, out, ev.e3, ev.e3.high, false);
+    }
+    for (const chan::SegmentEvidence &ev : a.segmentEvidences)
+    {
+      if (ev.e2.startBar < 0) continue;
+      WriteFeatureSpan(count, out, ev.e2, ev.e2.high, true);
+    }
+  });
+}
+
+// 55 调试：线段特征序列元素下沿（第67/71课）。与 54 号配对画特征序列元素框。
+void DebugEigenLow(int count, float *out, float *high, float *low, float *config)
+{
+  Run(count, out, high, low, config, [&](const Analysis &a, const LevelConfig &) {
+    for (const chan::SegmentEvidence &ev : a.segmentEvidences)
+    {
+      if (ev.e2.startBar < 0) continue;
+      WriteFeatureSpan(count, out, ev.e1, ev.e1.low, false);
+      WriteFeatureSpan(count, out, ev.e3, ev.e3.low, false);
+    }
+    for (const chan::SegmentEvidence &ev : a.segmentEvidences)
+    {
+      if (ev.e2.startBar < 0) continue;
+      WriteFeatureSpan(count, out, ev.e2, ev.e2.low, true);
+    }
+  });
+}
+
+// 56 调试：显示端点定型状态，+1 已定型（pivotFinalAt >= 0），-1 演化未定型。
+void DebugPivotFinal(int count, float *out, float *high, float *low, float *config)
+{
+  Run(count, out, high, low, config, [&](const Analysis &a, const LevelConfig &view) {
+    for (std::size_t i = 0; i < a.snapshot.pivots.size(); i++)
+    {
+      int idx = chan::DisplayPivotIndex(a.snapshot.pivots[i], view);
+      if (!InRange(idx, count)) continue;
+      bool finalized = i < a.pivotFinalAt.size() && a.pivotFinalAt[i] >= 0;
+      out[idx] = finalized ? 1.0f : -1.0f;
+    }
+  });
+}
+
+// 57 调试：末端只读预览虚笔（不修改核心端点）。起点写 ±1，预览末端写 ±2（向上 +1/+2，向下 -1/-2）。
+void DebugVirtualTail(int count, float *out, float *high, float *low, float *config)
+{
+  Run(count, out, high, low, config, [&](const Analysis &a, const LevelConfig &) {
+    chan::VirtualTail vt = chan::ComputeVirtualTail(MakeSeries(count, high, low), a.snapshot.pivots);
+    if (!vt.valid || vt.fromPivot < 0 || static_cast<std::size_t>(vt.fromPivot) >= a.snapshot.pivots.size()) return;
+    float dir = vt.kind == chan::Kind::Top ? 1.0f : -1.0f;
+    int fromIdx = a.snapshot.pivots[static_cast<std::size_t>(vt.fromPivot)].index;
+    if (InRange(fromIdx, count)) out[fromIdx] = dir;
+    if (InRange(vt.toIndex, count)) out[vt.toIndex] = dir * 2.0f;
+  });
+}
+
+// 58 调试：中枢延伸满9段升级提示（第20课）。在第9段终点写入 +9（上升中枢）/ -9（下降中枢）。
+void DebugCenterUpgrade(int count, float *out, float *high, float *low, float *config)
+{
+  Run(count, out, high, low, config, [&](const Analysis &a, const LevelConfig &) {
+    for (const chan::Center &c : a.snapshot.centers)
+    {
+      if (!chan::CenterExtendedUpgrade(c) || c.firstPivot < 0) continue;
+      std::size_t ninth = static_cast<std::size_t>(c.firstPivot + 9);
+      if (ninth >= a.snapshot.pivots.size()) continue;
+      int idx = a.snapshot.pivots[ninth].index;
+      if (InRange(idx, count)) out[idx] = c.direction >= 0 ? 9.0f : -9.0f;
+    }
+  });
 }
 
 unsigned AnalysisBuildsForTesting() { return g_builds; }

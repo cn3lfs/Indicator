@@ -35,8 +35,24 @@ extern "C" {
 /* v20不兼容主版本：结构化配置与一次构建两级，删除整数配置/flags/独立区间套。
  * 所有业务行保持v10布局；packed仅用于schema，其他POD按4字节字段布局。
  * 默认分析level0/1分别保留旧配置0/1100的业务字节。
- * v21移除first，strokeEndpoint=1改为后续相邻次高低补选second；布局与v20一致。 */
-#define CZSC_API_VERSION 22
+ * v21移除first，strokeEndpoint=1改为后续相邻次高低补选second；布局与v20一致。
+ * v23追加错误码、调试透视表（CZSC_OUTPUT_DEBUG）、中枢9段升级/扩展簇、BOLL(20,2)、
+ * 高层递归信号表与有状态增量会话 API。 */
+#define CZSC_API_VERSION 23
+
+/* 机器可读错误码（v23，由 czsc_last_error_code() 返回，线程局部） */
+#define CZSC_ERR_OK 0
+#define CZSC_ERR_NULL_ARG 100
+#define CZSC_ERR_INVALID_SIZE 101
+#define CZSC_ERR_INVALID_INPUT 102
+#define CZSC_ERR_INVALID_CONFIG 200
+#define CZSC_ERR_INVALID_OUTPUTS 201
+#define CZSC_ERR_INVALID_PROJ 202
+#define CZSC_ERR_INVALID_HANDLE 300
+#define CZSC_ERR_INVALID_LEVEL 301
+#define CZSC_ERR_UNREQUESTED 302
+#define CZSC_ERR_OOM 400
+#define CZSC_ERR_INTERNAL 401
 
 /* czsc_signal.context 位定义（研判语义，信号确认当时计算、随信号冻结） */
 #define CZSC_CTX_ABC 0x01u            /* a+A+b+B+c 完整：一类的 c 段内含 B 中枢的三类点（第37课） */
@@ -72,6 +88,8 @@ typedef struct czsc_projection
 #define CZSC_OUTPUT_RECURSION 8u
 #define CZSC_OUTPUT_NESTED 16u
 #define CZSC_OUTPUT_DEFAULT 31u
+#define CZSC_OUTPUT_DEBUG 32u
+#define CZSC_OUTPUT_ALL 63u
 #pragma pack(push, 1)
 typedef struct czsc_config_field
 {
@@ -154,6 +172,10 @@ typedef struct czsc_center
   /* ---- v6 ---- */
   int32_t established;    /* 中枢成立的K线 = 第三个成员段终端点（端点表 firstPivot+3）的分型成立；
                              与第 0 层递归节点 established、czsc_recursive_center.established 同口径 */
+  /* ---- v23（第20课9段延伸升级与扩展簇只读分组，不合并原始中枢） ---- */
+  int32_t memberCount;      /* 中枢成员段数 = lastPivot - firstPivot */
+  int32_t extendedUpgrade;  /* 1 = 延伸满 9 段升级（第20课）；0 = 未满 */
+  int32_t expansionCluster; /* 扩展簇只读分组编号（连续 CenterRelation::Expansion 共享编号，随快照相邻中枢解析）；非扩展 -1 */
 } czsc_center;
 
 /* 走势类型（第17课）：盘整 = 1 个中枢；趋势 = 连续同向关系的 >=2 个中枢 */
@@ -274,6 +296,10 @@ typedef struct czsc_bar
   /* ---- v6：均线吻所用的同一组均线（第11课），价格 = 收盘价；前 N-1 根为已有K线的算术平均（窗口不足时不补空） ---- */
   float maShort;          /* MA5 */
   float maLong;           /* MA20 */
+  /* ---- v23（第90课 BOLL 辅助中阴，N=20, K=2，严格因果） ---- */
+  float bollMid;
+  float bollUpper;
+  float bollLower;
 } czsc_bar;
 
 /* 区间套（第27/61课；小转大候选见第43/44课）：低级别一类信号 → 高级别结构。由同一个快照两级结构生成。 */
@@ -301,6 +327,7 @@ CZSC_API int32_t czsc_api_version(void);
  * 返回静态字符串，勿释放 */
 CZSC_API const char *czsc_build_commit(void);
 CZSC_API const char *czsc_last_error(void);
+CZSC_API int32_t czsc_last_error_code(void);
 CZSC_API void *czsc_build(const czsc_input *input, const czsc_config *config, uint32_t outputs);
 CZSC_API int32_t czsc_set_projection(void *snapshot, const czsc_projection *projection);
 CZSC_API void czsc_snapshot_free(void *snapshot);
@@ -382,12 +409,98 @@ typedef struct czsc_recursive_connection
   int32_t confirmedAt;    /* 定型K线（两侧分组与全部成员均定型）；未定型 -1 */
 } czsc_recursive_connection;
 
+/* 高层递归信号（outputs RECURSION，v23，第17/24课同构递归）：level >= 1 的买卖点，按 (level, ordinal) 升序 */
+typedef struct czsc_recursive_signal
+{
+  uint32_t size;           /* sizeof(czsc_recursive_signal) */
+  int32_t level;           /* 递归层级（>= 1） */
+  int32_t ordinal;         /* 本层内信号序号 */
+  int32_t index;           /* 信号所在原始K线下标 */
+  int32_t type;            /* 1/2/3 = 一二三类买点，-1/-2/-3 = 一二三类卖点 */
+  int32_t centerOrdinal;   /* 所属本层递归中枢序号；无 -1 */
+  int32_t movementOrdinal; /* 所属本层递归走势序号；无 -1 */
+  float stop;              /* 失效价（第20/21/27课） */
+  int32_t confirmedAt;     /* 严格因果定型K线；未定型 -1 */
+  int32_t quality;         /* 1 确认 / 2 强质 */
+  uint32_t context;        /* CZSC_CTX_* 位掩码 */
+  czsc_divergence divergence;
+} czsc_recursive_signal; /* size 11*4 + 68 = 112 */
+
+/* 调试透视表（outputs DEBUG，v23，默认关闭，纯只读，不影响核心划分） */
+typedef struct czsc_merged_bar
+{
+  uint32_t size;           /* sizeof(czsc_merged_bar) */
+  int32_t first;           /* 覆盖原始K线起始下标（第62/65课） */
+  int32_t last;            /* 覆盖原始K线结束下标 */
+  int32_t highAt;          /* 最高价所在原始K线下标 */
+  int32_t lowAt;           /* 最低价所在原始K线下标 */
+  float high;              /* 合并后最高价 */
+  float low;               /* 合并后最低价 */
+} czsc_merged_bar; /* size 28 */
+
+typedef struct czsc_fractal
+{
+  uint32_t size;           /* sizeof(czsc_fractal) */
+  int32_t kind;            /* +1 顶分型 / -1 底分型（第62课） */
+  int32_t index;           /* 极值原始K线下标 */
+  int32_t merged;          /* 中间合并K线下标 */
+  float high;              /* 中间合并K线最高价 */
+  float low;               /* 中间合并K线最低价 */
+  int32_t confirmedAt;     /* 右侧首根非包含K线出现即成立 */
+} czsc_fractal; /* size 28 */
+
+typedef struct czsc_eigen_fx
+{
+  uint32_t size;           /* sizeof(czsc_eigen_fx) */
+  int32_t segmentPivot;    /* 对应线段端点下标 */
+  int32_t pivotBar;        /* 线段端点真实极值K线下标 */
+  int32_t direction;       /* 原线段方向 +1/-1 */
+  int32_t reason;          /* 转折原因（第67/71课 SegmentBreakReason） */
+  int32_t hasGap;          /* 1 = 第一、二元素存在缺口；0 = 无 */
+  int32_t reverseConfirmBar; /* 第二种情况反向特征分型确认K线；无 -1 */
+  int32_t e1StartPivot, e1EndPivot, e1StartBar, e1EndBar;
+  float e1High, e1Low;
+  int32_t e2StartPivot, e2EndPivot, e2StartBar, e2EndBar;
+  float e2High, e2Low;
+  int32_t e3StartPivot, e3EndPivot, e3StartBar, e3EndBar;
+  float e3High, e3Low;
+} czsc_eigen_fx; /* size 100 (25 * 4) */
+
+typedef struct czsc_virtual_tail
+{
+  uint32_t size;           /* sizeof(czsc_virtual_tail) */
+  int32_t valid;           /* 1 = 存在只读预览虚笔；0 = 无 */
+  int32_t fromPivot;       /* 起点端点表下标（当前最后一个已确认端点） */
+  int32_t toIndex;         /* 预览末端原始K线下标 */
+  int32_t kind;            /* 预览末端方向 +1 顶 / -1 底；无效为 0 */
+  float price;             /* 预览末端高/低价 */
+} czsc_virtual_tail; /* size 24 */
+
 /* 区间套直接读取family快照；须请求NESTED与两级。递归行level为本级内部递归层，非访问参数level。 */
 CZSC_API const czsc_recursive_node *czsc_level_recursive_nodes(void *snapshot, int32_t level, int32_t *count);  /* 未请求RECURSION时为空 */
 CZSC_API const int32_t *czsc_level_recursive_children(void *snapshot, int32_t level, int32_t *count);          /* 子节点的节点表下标 */
 CZSC_API const czsc_recursive_center *czsc_level_recursive_centers(void *snapshot, int32_t level, int32_t *count);          /* v5，未请求RECURSION时为空 */
 CZSC_API const czsc_recursive_connection *czsc_level_recursive_connections(void *snapshot, int32_t level, int32_t *count);  /* v5，未请求RECURSION时为空 */
+CZSC_API const czsc_recursive_signal *czsc_level_recursive_signals(void *snapshot, int32_t level, int32_t *count);          /* v23，未请求RECURSION时为空 */
 CZSC_API const czsc_nested *czsc_nested_rows(void *snapshot, int32_t *count);
+
+/* 调试透视表访问器（v23）：未请求 CZSC_OUTPUT_DEBUG 时 czsc_debug_* 返回 NULL、*count=0 并置 CZSC_ERR_UNREQUESTED */
+CZSC_API const czsc_merged_bar *czsc_debug_merged_bars(void *snapshot, int32_t *count);
+CZSC_API const czsc_fractal *czsc_debug_fractals(void *snapshot, int32_t *count);
+CZSC_API const czsc_eigen_fx *czsc_debug_eigen_fx(void *snapshot, int32_t *count);
+CZSC_API int32_t czsc_level_virtual_tail(void *snapshot, int32_t level, czsc_virtual_tail *out);
+
+/* 有状态增量会话 API（v23）：闭合K线逐根推进，未闭合K线只读预览绝不污染闭合态 */
+CZSC_API void *czsc_session_create(const czsc_config *config, uint32_t outputs);
+CZSC_API int32_t czsc_session_push_closed_bar(void *session, float high, float low, float close, float volume);
+CZSC_API int32_t czsc_session_preview_open_bar(void *session, float high, float low, float close, float volume);
+CZSC_API int32_t czsc_session_clear_preview(void *session);
+/* 返回会话当前有效K线总数（已闭合K线数 + 活动预览K线 0/1，与 czsc_session_snapshot 逐根表长度一致）；句柄无效返回 -1 */
+CZSC_API int32_t czsc_session_bar_count(void *session);
+/* 返回会话当前只读快照句柄（可直接传入 czsc_level_* / czsc_debug_* / czsc_nested_rows / czsc_set_projection），
+ * 生命周期归 session 管理，调用方不得对其调用 czsc_snapshot_free，下次 push/preview/clear/free 前有效。 */
+CZSC_API void *czsc_session_snapshot(void *session);
+CZSC_API void czsc_session_free(void *session);
 
 #ifdef __cplusplus
 }

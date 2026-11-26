@@ -3,6 +3,8 @@
 #include "sse_data.h"
 #include "tdx/presets.h"
 #include "tdx/exports.h"
+#include <fstream>
+#include <sstream>
 #include <vector>
 namespace
 {
@@ -48,4 +50,19 @@ TEST(PresetsHandleBomCrLfAndFinalLineWithoutNewline)
   CHECK(presets.at(9999).view.level==chan::CenterUnit::Segment);
   CHECK(tdx::ParsePresets("[3]\nstroke.gapThreshold=2e-").at(3).error==4);
   CHECK(tdx::ParsePresets("[3]\nstroke.gapThreshold=0,02").at(3).error==4);
+}
+
+TEST(PresetsIniFileParsesCleanly)
+{
+  std::ifstream in("formulas/czsc-presets.ini", std::ios::binary);
+  REQUIRE(in.good());
+  std::ostringstream ss; ss << in.rdbuf();
+  auto presets = tdx::ParsePresets(ss.str());
+  for (int id : {0, 1, 2, 3, 4, 5, 6, 7, 8})
+  {
+    REQUIRE(presets.count(id) == 1);
+    CHECK(presets.at(id).error == 0);
+  }
+  CHECK(presets.at(7).view.outputs.debug && presets.at(8).view.outputs.debug);
+  CHECK(presets.at(7).view.level == chan::CenterUnit::Stroke && presets.at(8).view.level == chan::CenterUnit::Segment);
 }

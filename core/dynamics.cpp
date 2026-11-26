@@ -1,5 +1,6 @@
 #include "core/dynamics.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace chan
@@ -153,6 +154,41 @@ MovingAverages BuildMovingAverages(const Series &s)
   m.longMa = MovingAverage(price, kLongMa);
   m.kisses = ClassifyKisses(m.shortMa, m.longMa, s.volume);
   return m;
+}
+
+// 第90课因果布林带：每根仅取 [max(0, i-period+1), i] 窗口，双精度算均值与总体标准差防浮点误差
+Bollinger BuildBollinger(const Series &s, int period, float k)
+{
+  Bollinger b;
+  int n = s.Size();
+  if (n <= 0) return b;
+  if (period < 1) period = 1;
+  std::size_t count = static_cast<std::size_t>(n);
+  b.mid.resize(count);
+  b.upper.resize(count);
+  b.lower.resize(count);
+  double dk = static_cast<double>(k);
+  for (int i = 0; i < n; ++i)
+  {
+    int lo = std::max(0, i - period + 1);
+    int win = i - lo + 1;
+    double sum = 0.0;
+    for (int j = lo; j <= i; ++j) sum += static_cast<double>(s.PriceAt(j));
+    double mean = sum / static_cast<double>(win);
+    double varSum = 0.0;
+    for (int j = lo; j <= i; ++j)
+    {
+      double d = static_cast<double>(s.PriceAt(j)) - mean;
+      varSum += d * d;
+    }
+    double var = std::max(0.0, varSum / static_cast<double>(win));
+    double sd = std::sqrt(var);
+    std::size_t idx = static_cast<std::size_t>(i);
+    b.mid[idx] = static_cast<float>(mean);
+    b.upper[idx] = static_cast<float>(mean + dk * sd);
+    b.lower[idx] = static_cast<float>(mean - dk * sd);
+  }
+  return b;
 }
 
 std::vector<int8_t> Gaps(const Series &s)

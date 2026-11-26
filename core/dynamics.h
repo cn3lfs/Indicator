@@ -49,6 +49,14 @@ struct MovingAverages
 
 MovingAverages BuildMovingAverages(const Series &s);
 
+// 布林带（第90课：辅助中阴阶段判断，默认 N=20, K=2；严格因果，前 period-1 根按已有窗口计算总体标准差）
+struct Bollinger
+{
+  std::vector<float> mid, upper, lower;
+};
+
+Bollinger BuildBollinger(const Series &s, int period = 20, float k = 2.0f);
+
 // 缺口（借鉴 czsc check_gap_info，只给当下可知部分）：H[i-1]<L[i] 为 +1，L[i-1]>H[i] 为 -1，否则 0
 std::vector<int8_t> Gaps(const Series &s);
 

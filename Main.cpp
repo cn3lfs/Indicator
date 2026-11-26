@@ -43,6 +43,15 @@ static PluginTCalcFuncInfo Info[] =
   {44, &tdx::RecentLiveBuys},
   {45, &tdx::RecentLiveSells},
   {46, &tdx::PresetDiagnostic},
+  {50, &tdx::DebugMergedHigh},      // 调试：合并K线上沿（仅发生包含合并处非零）
+  {51, &tdx::DebugMergedLow},       // 调试：合并K线下沿
+  {52, &tdx::DebugFractals},        // 调试：合并分型极值±1/成立±2
+  {53, &tdx::DebugEigenCode},       // 调试：线段特征序列转折码±1..±5/反确±21
+  {54, &tdx::DebugEigenHigh},       // 调试：线段特征序列元素上沿
+  {55, &tdx::DebugEigenLow},        // 调试：线段特征序列元素下沿
+  {56, &tdx::DebugPivotFinal},      // 调试：端点定型状态 +1已定型/-1演化中
+  {57, &tdx::DebugVirtualTail},     // 调试：末端只读预览虚笔 起点±1/末端±2
+  {58, &tdx::DebugCenterUpgrade},   // 调试：中枢延伸满9段升级 ±9
   {0, NULL},
 };
 

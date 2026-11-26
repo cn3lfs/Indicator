@@ -91,6 +91,7 @@ int CenterStream::Update(const std::vector<Pivot> &p, std::size_t dirty)
   std::vector<Center> oldTail(out_.begin() + static_cast<std::ptrdiff_t>(keep), out_.end());
   out_.resize(keep);
   scoped_ = false;
+  scopedCheckpoints_.clear();
   Run(p, i, p.empty() ? 0 : p.size() - 1, 0, false);
   std::size_t k = 0;
   while (k < oldTail.size() && keep + k < out_.size() && Same(oldTail[k], out_[keep + k])) k++;
@@ -132,12 +133,51 @@ std::vector<CenterScope> CenterScopes(const std::vector<Pivot> &strokes, const s
 
 int CenterStream::UpdateScoped(const std::vector<Pivot> &p, const std::vector<CenterScope> &scopes, int finalScopeBar)
 {
-  // 父线段归属可在笔dirty之前改写；新口径暂以全区间重建保证因果一致。
-  std::vector<Center> old = out_;
-  out_.clear(); checkpoints_.clear(); horizon_ = Horizon();
-  scoped_ = true; finalScopeBar_ = finalScopeBar;
-  for (const auto &scope : scopes)
+  return UpdateScoped(p, scopes, static_cast<std::size_t>(0), finalScopeBar);
+}
+
+int CenterStream::UpdateScoped(const std::vector<Pivot> &p, const std::vector<CenterScope> &scopes,
+                               std::size_t dirtyPivot, int finalScopeBar)
+{
+  // 父段前缀检查点续算：仅复用自首段起连续未变、已闭合且读取视界均严格早于 dirtyPivot 的前缀
+  std::size_t reuseCount = 0;
+  if (scoped_ && p.size() >= 4)
   {
+    std::size_t n = std::min(scopedCheckpoints_.size(), scopes.size());
+    for (std::size_t k = 0; k < n; ++k)
+    {
+      const ScopedCheckpoint &cp = scopedCheckpoints_[k];
+      const CenterScope &scope = scopes[k];
+      if (cp.scopeIndex != k || !scope.closed || scope.first != cp.first || scope.last != cp.last ||
+          scope.direction != cp.direction || scope.boundary.unbounded != cp.boundary.unbounded ||
+          scope.boundary.max != cp.boundary.max || !scope.boundary.Before(dirtyPivot) ||
+          !cp.horizon.Before(dirtyPivot))
+        break;
+      reuseCount = k + 1;
+    }
+  }
+  std::size_t keep = 0;
+  if (reuseCount > 0)
+  {
+    const ScopedCheckpoint &cp = scopedCheckpoints_[reuseCount - 1];
+    keep = cp.outSize;
+    checkpoints_.resize(cp.cpSize);
+    horizon_ = cp.horizon;
+    scopedCheckpoints_.resize(reuseCount);
+  }
+  else
+  {
+    checkpoints_.clear();
+    scopedCheckpoints_.clear();
+    horizon_ = Horizon();
+  }
+  std::vector<Center> oldTail(out_.begin() + static_cast<std::ptrdiff_t>(keep), out_.end());
+  out_.resize(keep);
+  scoped_ = true;
+  finalScopeBar_ = finalScopeBar;
+  for (std::size_t si = reuseCount; si < scopes.size(); ++si)
+  {
+    const CenterScope &scope = scopes[si];
     // 未收尾父段的终点可回退到段内极值（起点被破收段），段内中枢都依赖数据尽头
     if (!scope.closed) horizon_.Bound();
     Run(p, scope.first + 1, scope.last, scope.direction, scope.closed);
@@ -147,10 +187,12 @@ int CenterStream::UpdateScoped(const std::vector<Pivot> &p, const std::vector<Ce
     horizon_.Read(scope.boundary.max);
     if (!scope.closed || scope.boundary.unbounded) horizon_.Bound();
     checkpoints_.push_back({scope.last, out_.size(), horizon_});
+    scopedCheckpoints_.push_back(
+        {si, scope.first, scope.last, scope.direction, out_.size(), checkpoints_.size(), horizon_, scope.boundary});
   }
   std::size_t k = 0;
-  while (k < old.size() && k < out_.size() && Same(old[k], out_[k])) ++k;
-  return k == old.size() && k == out_.size() ? -1 : static_cast<int>(k);
+  while (k < oldTail.size() && keep + k < out_.size() && Same(oldTail[k], out_[keep + k])) ++k;
+  return (k == oldTail.size() && keep + k == out_.size()) ? -1 : static_cast<int>(keep + k);
 }
 
 std::vector<Center> BuildCentersInSegments(const std::vector<Pivot> &p, const std::vector<Pivot> &segments)
@@ -272,6 +314,20 @@ CenterRelation Relate(const Center &prev, const Center &next)
   if (next.dd > prev.gg) return CenterRelation::Up;
   if (next.gg < prev.dd) return CenterRelation::Down;
   return CenterRelation::Expansion;
+}
+
+// 第20课：相邻中枢按 Relate == Expansion 形成扩展簇（不合并中枢，仅给只读簇编号）
+std::vector<int> CenterExpansionClusters(const std::vector<Center> &centers)
+{
+  std::vector<int> clusters(centers.size(), -1);
+  int nextCluster = 0;
+  for (std::size_t i = 1; i < centers.size(); ++i)
+  {
+    if (Relate(centers[i - 1], centers[i]) != CenterRelation::Expansion) continue;
+    if (clusters[i - 1] < 0) clusters[i - 1] = nextCluster++;
+    clusters[i] = clusters[i - 1];
+  }
+  return clusters;
 }
 
 namespace

@@ -5,9 +5,11 @@
 #include "sse_data.h"
 #include "core/engine.h"
 #include "core/morphology.h"
+#include "core/structure.h"
 #include "tdx/exports.h"
 #include "tdx/event_projection.h"
 
+#include <cmath>
 #include <vector>
 
 namespace
@@ -253,4 +255,206 @@ TEST(TdxMillionDigitDoesNotCollideWithEarlyModeCache)
   CHECK(bounded == expected);
   CHECK(Call(tdx::EarlySignals,s,0) == early);
   CHECK(Call(tdx::Signals,s,1000000) == bounded);
+}
+
+namespace
+{
+std::vector<float> CallPreset(void (*f)(int, float *, float *, float *, float *),
+                              std::vector<float> &h, std::vector<float> &l, float preset)
+{
+  int n = static_cast<int>(h.size());
+  std::vector<float> out(static_cast<std::size_t>(n), -9.0f), cfg(static_cast<std::size_t>(n), preset);
+  f(n, out.data(), h.data(), l.data(), cfg.data());
+  return out;
+}
+
+// 构造含 9 段以上中枢延伸的振荡K线序列（每段6根严格笔，保证产生 >= 9 成员段的中枢）
+void BuildNineSegmentCenterSeries(std::vector<float> &h, std::vector<float> &l)
+{
+  auto addLeg = [&](float from, float to, int steps) {
+    for (int i = 1; i <= steps; i++)
+    {
+      float mid = from + (to - from) * static_cast<float>(i) / static_cast<float>(steps);
+      h.push_back(mid + 1.0f);
+      l.push_back(mid - 1.0f);
+    }
+  };
+  h.push_back(11.0f);
+  l.push_back(9.0f);
+  // 进入段向上到 30，随后在 [20, 30] 区间内来回震荡 11 笔（确保成员段 >= 9）
+  addLeg(10.0f, 30.0f, 6);
+  for (int k = 0; k < 6; k++)
+  {
+    addLeg(30.0f, 20.0f, 6);
+    addLeg(20.0f, 30.0f, 6);
+  }
+  addLeg(30.0f, 42.0f, 6);
+}
+}  // namespace
+
+TEST(TdxDebugFunctionsAndCacheReuse)
+{
+  // 1. outputs.debug 预设字段解析
+  auto parsed = tdx::ParsePresets("[10]\noutputs.debug=on\n[11]\noutputs.debug=off\n[12]\noutputs.debug=bad\n");
+  CHECK(parsed.at(10).error == 0 && parsed.at(10).view.outputs.debug);
+  CHECK(parsed.at(11).error == 0 && !parsed.at(11).view.outputs.debug);
+  CHECK(parsed.at(12).error == 4);
+
+  // 2. 手工用例：50/51 合并K线框 + 52 分型极值优先于同根成立点
+  tdx::ResetForTesting();
+  {
+    // K0:[4,6] K1:[5,8] K2:[6,7](被K1包含→向上合并高8低6,区间[1,2]) K3:[3,5](底/右侧确认顶分型) K4:[5,9](确认底分型)
+    // 其中顶分型(K1/K2合并)极值在K1, confirmedAt=3；底分型(K3)极值在K3, confirmedAt=4 → K3同为顶成立与底极值，应优先输出 -1
+    std::vector<float> h{6, 8, 7, 5, 9};
+    std::vector<float> l{4, 5, 6, 3, 5};
+    auto mh = CallPreset(tdx::DebugMergedHigh, h, l, 0);
+    auto ml = CallPreset(tdx::DebugMergedLow, h, l, 0);
+    auto fx = CallPreset(tdx::DebugFractals, h, l, 0);
+    CHECK(mh[0] == 0.0f && mh[1] == 8.0f && mh[2] == 8.0f && mh[3] == 0.0f && mh[4] == 0.0f);
+    CHECK(ml[0] == 0.0f && ml[1] == 6.0f && ml[2] == 6.0f && ml[3] == 0.0f && ml[4] == 0.0f);
+    CHECK(fx[1] == 1.0f && fx[3] == -1.0f && fx[4] == -2.0f);
+  }
+
+  // 3. 手工用例：57 末端虚笔预览（不改核心端点）与 58 中枢满9段升级
+  tdx::ResetForTesting();
+  {
+    std::vector<float> h, l;
+    BuildNineSegmentCenterSeries(h, l);
+    // 末端追加一根向下影线，确保末端存在只读虚笔预览
+    h.push_back(40.0f);
+    l.push_back(37.0f);
+    auto series = chan::Series::FromRaw(static_cast<int>(h.size()), h.data(), l.data());
+    chan::AnalysisConfig cfg;
+    auto family = chan::AnalyzeFamily(series, cfg);
+    const chan::Analysis &strokeA = family.levels[0];
+
+    auto pivotsBefore = CallPreset(tdx::Pivots, h, l, 0);
+    auto vtOut = CallPreset(tdx::DebugVirtualTail, h, l, 0);
+    auto cuOut = CallPreset(tdx::DebugCenterUpgrade, h, l, 0);
+    auto pivotsAfter = CallPreset(tdx::Pivots, h, l, 0);
+    CHECK(pivotsBefore == pivotsAfter);
+
+    chan::VirtualTail vt = chan::ComputeVirtualTail(series, strokeA.snapshot.pivots);
+    REQUIRE(vt.valid);
+    float expectedDir = vt.kind == chan::Kind::Top ? 1.0f : -1.0f;
+    CHECK(vtOut[static_cast<std::size_t>(strokeA.snapshot.pivots[static_cast<std::size_t>(vt.fromPivot)].index)] == expectedDir);
+    CHECK(vtOut[static_cast<std::size_t>(vt.toIndex)] == expectedDir * 2.0f);
+
+    bool foundUpgrade = false;
+    for (const chan::Center &c : strokeA.snapshot.centers)
+    {
+      if (!chan::CenterExtendedUpgrade(c)) continue;
+      foundUpgrade = true;
+      int idx = strokeA.snapshot.pivots[static_cast<std::size_t>(c.firstPivot + 9)].index;
+      CHECK(cuOut[static_cast<std::size_t>(idx)] == (c.direction >= 0 ? 9.0f : -9.0f));
+    }
+    CHECK(foundUpgrade);
+    CHECK(NonZero(cuOut) > 0);
+  }
+
+  // 4. SSE 真实样本：50..58 结果精确对齐内核，且复用 Pivots(0)+Pivots(1) 的缓存（零额外分析构建）
+  tdx::ResetForTesting();
+  Sse s;
+  auto series = chan::Series::FromRaw(s.n, s.h.data(), s.l.data());
+  auto family = chan::AnalyzeFamily(series, chan::AnalysisConfig{});
+  const chan::Analysis &strokeA = family.levels[0];
+  const chan::Analysis &segA = family.levels[1];
+
+  auto p0 = CallPreset(tdx::Pivots, s.h, s.l, 0);
+  auto p1 = CallPreset(tdx::Pivots, s.h, s.l, 1);
+  CHECK(NonZero(p0) > NonZero(p1));
+  CHECK(tdx::AnalysisBuildsForTesting() == 1);
+
+  auto mh = CallPreset(tdx::DebugMergedHigh, s.h, s.l, 0);
+  auto ml = CallPreset(tdx::DebugMergedLow, s.h, s.l, 0);
+  auto fx = CallPreset(tdx::DebugFractals, s.h, s.l, 0);
+  auto ec = CallPreset(tdx::DebugEigenCode, s.h, s.l, 1);
+  auto eh = CallPreset(tdx::DebugEigenHigh, s.h, s.l, 1);
+  auto el = CallPreset(tdx::DebugEigenLow, s.h, s.l, 1);
+  auto pf = CallPreset(tdx::DebugPivotFinal, s.h, s.l, 0);
+  auto vt = CallPreset(tdx::DebugVirtualTail, s.h, s.l, 0);
+  auto cu0 = CallPreset(tdx::DebugCenterUpgrade, s.h, s.l, 0);
+  // 50..58（预设 0/1）全部命中同一 FamilyAnalysis 缓存槽，不触发任何重建
+  CHECK(tdx::AnalysisBuildsForTesting() == 1);
+
+  // 校验 50/51
+  CHECK(NonZero(mh) > 0 && NonZero(ml) > 0);
+  for (const chan::MergedBar &b : strokeA.inputs->bars)
+  {
+    if (b.last > b.first)
+    {
+      for (int i = b.first; i <= b.last; i++)
+      {
+        CHECK(mh[static_cast<std::size_t>(i)] == b.high);
+        CHECK(ml[static_cast<std::size_t>(i)] == b.low);
+      }
+    }
+    else
+    {
+      CHECK(mh[static_cast<std::size_t>(b.first)] == 0.0f);
+      CHECK(ml[static_cast<std::size_t>(b.first)] == 0.0f);
+    }
+  }
+
+  // 校验 52：极值点全为 ±1，成立点非零（且不被同根覆盖破坏极值）
+  for (const chan::Fractal &f : strokeA.inputs->fractals)
+  {
+    CHECK(fx[static_cast<std::size_t>(f.index)] == (f.kind == chan::Kind::Top ? 1.0f : -1.0f));
+    CHECK(fx[static_cast<std::size_t>(f.confirmedAt)] != 0.0f);
+  }
+
+  // 校验 53/54/55：线段特征序列证据与特征元素框
+  REQUIRE(!segA.segmentEvidences.empty());
+  CHECK(NonZero(ec) > 0 && NonZero(eh) > 0 && NonZero(el) > 0);
+  for (const chan::SegmentEvidence &ev : segA.segmentEvidences)
+  {
+    if (ev.reason != chan::SegmentBreakReason::None)
+      CHECK(ec[static_cast<std::size_t>(ev.pivotBar)] != 0.0f);
+    if (ev.hasGap && ev.reverseConfirmBar >= 0)
+      CHECK(ec[static_cast<std::size_t>(ev.reverseConfirmBar)] != 0.0f);
+    if (ev.e2.startBar >= 0)
+    {
+      for (int i = ev.e2.startBar; i <= ev.e2.endBar; i++)
+      {
+        CHECK(eh[static_cast<std::size_t>(i)] > 0.0f);
+        CHECK(el[static_cast<std::size_t>(i)] > 0.0f);
+      }
+    }
+  }
+
+  // 校验 56：端点定型状态
+  CHECK(NonZero(pf) == static_cast<int>(strokeA.snapshot.pivots.size()));
+  for (std::size_t i = 0; i < strokeA.snapshot.pivots.size(); i++)
+  {
+    int idx = strokeA.snapshot.pivots[i].index;
+    float expected = (i < strokeA.pivotFinalAt.size() && strokeA.pivotFinalAt[i] >= 0) ? 1.0f : -1.0f;
+    CHECK(pf[static_cast<std::size_t>(idx)] == expected);
+  }
+
+  // 校验 57：末端虚笔
+  chan::VirtualTail sseVt = chan::ComputeVirtualTail(series, strokeA.snapshot.pivots);
+  if (sseVt.valid)
+  {
+    float dir = sseVt.kind == chan::Kind::Top ? 1.0f : -1.0f;
+    CHECK(vt[static_cast<std::size_t>(strokeA.snapshot.pivots[static_cast<std::size_t>(sseVt.fromPivot)].index)] == dir);
+    CHECK(vt[static_cast<std::size_t>(sseVt.toIndex)] == dir * 2.0f);
+  }
+  else
+  {
+    CHECK(NonZero(vt) == 0);
+  }
+
+  // 校验 58（预设 0 与预设 2 缓存复用）
+  for (const chan::Center &c : strokeA.snapshot.centers)
+  {
+    if (chan::CenterExtendedUpgrade(c))
+    {
+      int idx = strokeA.snapshot.pivots[static_cast<std::size_t>(c.firstPivot + 9)].index;
+      CHECK(cu0[static_cast<std::size_t>(idx)] == (c.direction >= 0 ? 9.0f : -9.0f));
+    }
+  }
+  (void)CallPreset(tdx::CenterHigh, s.h, s.l, 2);
+  CHECK(tdx::AnalysisBuildsForTesting() == 2);
+  (void)CallPreset(tdx::DebugCenterUpgrade, s.h, s.l, 2);
+  CHECK(tdx::AnalysisBuildsForTesting() == 2);
 }

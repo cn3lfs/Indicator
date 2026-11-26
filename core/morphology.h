@@ -89,6 +89,7 @@ public:
   explicit SegmentStream(SegmentConfig config) : method_(config.method), startBreak_(config.startBreak) {}
   int Update(const std::vector<Pivot> &strokes, std::size_t dirty);
   const std::vector<Pivot> &Pivots() const { return out_; }
+  const std::vector<SegmentEvidence> &Evidences() const { return evidences_; }
   // 已定型线段端点数：输入前 inputFinal 个端点不再改变时，视界落在其内的最后检查点之前的输出不再改变
   std::size_t FinalCount(std::size_t inputFinal) const;
   // 第 k 个输出端点不再是末元素时的累计读取视界；仍为末元素则无界
@@ -100,6 +101,9 @@ private:
     std::size_t start = 0, i = 0, candidate = 0, protect = 0, outSize = 0;
     bool has = false;
     Pivot outBack;
+    std::size_t evidenceSize = 0;
+    bool hasEvidenceBack = false;
+    SegmentEvidence evidenceBack;
     Horizon horizon;
   };
   void Save();
@@ -109,6 +113,7 @@ private:
   SegmentMethod method_;
   SegmentStartBreak startBreak_;
   std::vector<Pivot> out_;
+  std::vector<SegmentEvidence> evidences_;
   std::vector<Checkpoint> checkpoints_;
   Horizon horizon_;
   std::size_t start_ = 0, i_ = 0, candidate_ = 0, protect_ = 0;
@@ -122,6 +127,8 @@ std::vector<Pivot> SegmentPivotsFeature(const std::vector<Pivot> &strokes, Segme
 std::vector<Pivot> SegmentPivots(const std::vector<Pivot> &strokes, const SegmentConfig &config);
 // 仅用于输出投影；不可将此位置作为中枢/背驰/买卖点输入。
 int DisplayPivotIndex(const Pivot &pivot, const LevelConfig &config);
+// 只读末端预览虚笔（纯显示投影辅助，严禁进入核心结构/信号计算）。
+VirtualTail ComputeVirtualTail(const Series &s, const std::vector<Pivot> &pivots);
 std::vector<Pivot> BuildPivots(const std::vector<Fractal> &fractals, const LevelConfig &config, const Series *source = nullptr);
 
 }  // namespace chan

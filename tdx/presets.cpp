@@ -47,13 +47,14 @@ std::string SetField(chan::LevelConfig &c,const std::string &key,const std::stri
     else if(value=="extended")c.projection.centerBox=chan::CenterBox::Extended;
     else return "中枢框取值无效";
   }
-  else if(key=="outputs.events" || key=="outputs.recursion" || key=="outputs.nested")
+  else if(key=="outputs.events" || key=="outputs.recursion" || key=="outputs.nested" || key=="outputs.debug")
   {
     if(value!="on" && value!="off")return "输出开关取值无效";
     bool on=value=="on";
     if(key=="outputs.events")c.outputs.events=on;
     else if(key=="outputs.recursion")c.outputs.recursion=on;
-    else c.outputs.nested=on;
+    else if(key=="outputs.nested")c.outputs.nested=on;
+    else c.outputs.debug=on;
   }
   else return chan::ApplyAnalysisField(c.analysis,key,value);
   return {};

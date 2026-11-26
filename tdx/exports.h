@@ -33,6 +33,17 @@ void RecentLiveSells(int count, float *out, float *high, float *low, float *conf
 
 void PresetDiagnostic(int count,float *out,float *high,float *low,float *config); // 46：0合法/1编号非法/2不存在/3文件不可读/4字段非法
 
+// 50..58 调试透视导出（全部复用 FamilyAnalysis 缓存，零额外分析构建；纯只读，不影响核心划分）
+void DebugMergedHigh(int count, float *out, float *high, float *low, float *config);     // 50 合并K线上沿（第62/65课）
+void DebugMergedLow(int count, float *out, float *high, float *low, float *config);      // 51 合并K线下沿（第62/65课）
+void DebugFractals(int count, float *out, float *high, float *low, float *config);       // 52 合并分型极值±1/成立±2（第62课）
+void DebugEigenCode(int count, float *out, float *high, float *low, float *config);      // 53 线段特征序列转折码（第67/71课）
+void DebugEigenHigh(int count, float *out, float *high, float *low, float *config);      // 54 线段特征序列元素上沿（第67/71课）
+void DebugEigenLow(int count, float *out, float *high, float *low, float *config);       // 55 线段特征序列元素下沿（第67/71课）
+void DebugPivotFinal(int count, float *out, float *high, float *low, float *config);     // 56 端点定型状态 +1/-1
+void DebugVirtualTail(int count, float *out, float *high, float *low, float *config);    // 57 末端只读预览虚笔 ±1/±2
+void DebugCenterUpgrade(int count, float *out, float *high, float *low, float *config);  // 58 中枢延伸满9段升级 ±9（第20课）
+
 // 测试用：清空旁路注册与缓存
 void ResetForTesting();
 unsigned AnalysisBuildsForTesting();

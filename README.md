@@ -40,8 +40,17 @@
 | 44 / 45 | 近三根有效买 / 卖点 | 自身未结构撤销的最新信号码；按原位置+类型关联 | 当下 | — |
 | 46 | 预设诊断 | 0合法/1编号非法/2不存在/3文件不可读/4字段非法 | 工程 | — |
 | 40 | 注册真实收盘价/成交量 | `TDXDLL1(40,C,V,0)`，输出原样返回 C | — | — |
+| 50 / 51 | 调试合并K线上沿 / 下沿 | 被包含合并（`last > first`）的原始K线输出所属合并K线高 / 低，其余 `0` | 调试透视 | 第62/65课 |
+| 52 | 调试顶底分型 | 极值K线 `+1` 顶 / `-1` 底；成立K线（`confirmedAt`）`+2` 顶成立 / `-2` 底成立（永不冲突） | 调试透视 | 第62课 |
+| 53 | 调试特征序列转折码 | 线段转折点：`+1/-1` 无缺口、`+2/-2` 缺口确认、`+3/-3` 起点被破 Keep、`+4/-4` Revise/Stroke；反向分型确认K线 `+21/-21` | 调试透视 | 第67/71课 |
+| 54 / 55 | 调试特征序列元素上沿 / 下沿 | 线段转折关键元素（优先第二元素 `e2`，空位补 `e1`/`e3`）区间高 / 低 | 调试透视 | 第67/71课 |
+| 56 | 调试端点定型状态 | 显示端点处：`+1` 已定型（`confirmedAt>=0`）/ `-1` 演化未定型 | 调试透视 | 第62-71课 |
+| 57 | 调试末端只读预览虚笔 | 末已确认端点 `+1/-1`，预览极值K线 `+2/-2`（纯显示投影，不入核心计算） | 调试透视 | — |
+| 58 | 调试中枢 9 段升级 | 延伸满 9 段中枢在第 9 段终点输出 `+9`（上）/ `-9`（下），不合并原中枢区间 | 调试透视 | 第20课 |
 
-**预设号（api v22）**：`0` 默认笔级，`1` 默认线段级（共享同一次分析），`2` 主图口径（笔中枢服从所属特征序列线段、快速发布）。
+**主图调试开关（`formulas/chan-main.txt`）**：顶部提供默认关闭的简短英文开关 `DBG:=0;`（`0` 关闭 / `1` 合并K线框与顶底分型 / `2` 特征序列元素框、转折原因、未定型提醒、末端虚笔与 9 段升级 / `3` 全部调试）。默认 `DBG=0` 时主图视觉与旧版完全一致；可直接在公式里改为 `1..3`，或删去 `DBG:=0;` 后在通达信公式参数栏添加 `DBG(0,3,0)` 快捷键切换。`50..58` 号复用现有 4 槽 LRU 分析缓存，不产生额外内核重算。
+
+**预设号（api v23）**：`0` 默认笔级，`1` 默认线段级（共享同一次分析），`2` 主图口径（笔中枢服从所属特征序列线段、快速发布）。
 每个预设都显式包含 `signals.publication`，5/41、6/42、7/43读取同一预设的同一事件流，编号不再暗中改发布策略。
 自定义预设在 DLL 同目录的 UTF-8 `czsc-presets.ini`，节名 `[3]` 至 `[9999]`，也可覆盖内置0/1/2。
 完整参数表、成对预设、公式修改及诊断见 [通达信公式配置指南](docs/tdx-formula-configuration.md)。
@@ -86,12 +95,20 @@ make test      # 原生 g++ 运行单元测试与公式校验
 
 市场有风险，使用者自行承担任何由本软件而导致的买卖交易后果，作者本人不承担因为使用本软件而导致的任何直接或间接后果。
 
-结构化接口已升 **api v22**（`czsc_config` 末尾新增 `segmentStartBreak`；v21移除first，数值1改为second）。分析配置 `czsc_config`（36字节）与输出位集合、显示投影 `czsc_projection`（12字节）独立。
-`czsc_config_default/validate/id/parse` 提供默认、中文原因、规范文本身份与解析；`czsc_config_fields/choices/rules` 提供字段、带说明选项与禁用依赖，key全局唯一，`original=0`为社区或工程口径。
+结构化接口已升 **api v23**（v22 在 `czsc_config` 末尾新增 `segmentStartBreak`；v21 移除 first，数值 1 改为 second）。分析配置 `czsc_config`（36 字节）与输出位集合、显示投影 `czsc_projection`（12 字节）独立。
+`czsc_config_default/validate/id/parse` 提供默认、中文原因、规范文本身份与解析；`czsc_config_fields/choices/rules` 提供 15 个字段（含 `outputs.debug=off/on`）、带说明选项与禁用依赖，key 全局唯一，`original=0` 为社区或工程口径。
 `czsc_build(input, config, outputs)` 一次构建两级，`czsc_level_*` 访问时传 `level=0` 笔级或 `1` 线段级，区间套直接 `czsc_nested_rows`。
 `czsc_set_projection` 仅改显示分界和中枢框，不改分析、事件、递归或身份。默认分析为严格笔/极值端点/不处理缺口/特征序列/进入段/标准发布；默认中枢框含延伸。
+v23 核心增量能力（零破坏既有默认划分与业务语义）：
+- **调试透视（`CZSC_OUTPUT_DEBUG = 32u`，`CZSC_OUTPUT_ALL = 63u`，`CZSC_OUTPUT_DEFAULT` 保持 `31u`）**：开启后零拷贝导出 `czsc_debug_merged_bars`、`czsc_debug_fractals`、`czsc_debug_eigen_fx`（特征序列转折原因与三元素区间）以及 `czsc_level_virtual_tail`（只读末端预览虚笔）。
+- **高层递归信号（R4 闭环）**：`CZSC_OUTPUT_RECURSION` 下新增 `czsc_level_recursive_signals`（`czsc_recursive_signal`，112 字节），输出 `level >= 1` 递归走势的背驰度量、一二三类买卖点与严格因果 `confirmedAt`。
+- **有状态流式增量会话 `czsc_session_*`**：提供 `czsc_session_create` / `push_closed_bar` / `preview_open_bar` / `clear_preview` / `bar_count` / `snapshot` / `free`，支持实盘逐根闭合推进与盘中未闭合 K 线只读预览（零污染闭合态）。
+- **机器可读错误码**：新增 `czsc_last_error_code()`（`CZSC_ERR_*` 分域错误码，与线程局部 `czsc_last_error()` 同步维护）。
+- **第 20 课 9 段升级与扩展簇**：`czsc_center` 末尾追加 `memberCount`、`extendedUpgrade`、`expansionCluster`（56 → 68 字节，无填充），不合并或修改原始 `[ZD, ZG]`。
+- **第 90 课因果布林带 BOLL(20, 2)**：`czsc_bar` 末尾追加 `bollMid`、`bollUpper`、`bollLower`（40 → 52 字节，无填充），严格因果。
+- **Python 量化导出与反穿越回放脚本**：`scripts/czsc_export.py`（纯标准库 `ctypes`）支持 `export-json`、无未来函数特征宽表 `export-features`（含 `3a/3b` 只读派生位置标签）及 `verify-replay` 会话回放与反穿越自检。
 旧 `czsc_snapshot_build`、整数配置接口、`CZSC_FLAG_*`、单级取表与 `czsc_nested_build` 已删除。
-历史旧码映射见 [legacy-config-map.csv](docs/legacy-config-map.csv)，完整240行，其中first的80行在v21已退役并拒绝迁移，其余160行仍可迁移；业务行布局保持v10，输出随口径修正而变化，不再保证与旧版字节一致。
+历史旧码映射见 [legacy-config-map.csv](docs/legacy-config-map.csv)，完整 240 行，其中 first 的 80 行在 v21 已退役并拒绝迁移，其余 160 行仍可迁移。
 
 ### 分析与显示口径
 

@@ -104,15 +104,17 @@ float TdxCode(int32_t type) { return static_cast<float>(type > 0 ? type : 10 - t
 
 TEST(ApiVersionAndStructSizes)
 {
-  CHECK(czsc_api_version() == CZSC_API_VERSION && CZSC_API_VERSION == 22);
+  CHECK(czsc_api_version() == CZSC_API_VERSION && CZSC_API_VERSION == 23);
   CHECK(czsc_build_commit() != nullptr && czsc_build_commit()[0] != 0);
   // 全部为 4 字节字段、无填充：逐字节确定
-  CHECK(sizeof(czsc_pivot) == 7 * 4 && sizeof(czsc_center) == 14 * 4 && sizeof(czsc_movement) == 15 * 4);
+  CHECK(sizeof(czsc_pivot) == 7 * 4 && sizeof(czsc_center) == 17 * 4 && sizeof(czsc_movement) == 15 * 4);
   CHECK(sizeof(czsc_recursive_node) == 21 * 4 && sizeof(czsc_recursive_center) == 14 * 4 &&
-        sizeof(czsc_recursive_connection) == 10 * 4);
+        sizeof(czsc_recursive_connection) == 10 * 4 && sizeof(czsc_recursive_signal) == 11 * 4 + sizeof(czsc_divergence));
   CHECK(sizeof(czsc_divergence) == 17 * 4 && sizeof(czsc_breakout) == 7 * 4 + sizeof(czsc_divergence));
-  CHECK(sizeof(czsc_event) == 4 * 4 && sizeof(czsc_bar) == 10 * 4 && sizeof(czsc_nested) == 13 * 4);
+  CHECK(sizeof(czsc_event) == 4 * 4 && sizeof(czsc_bar) == 13 * 4 && sizeof(czsc_nested) == 13 * 4);
   CHECK(sizeof(czsc_signal) == 12 * 4 + sizeof(czsc_divergence) + 7 * 4);
+  CHECK(sizeof(czsc_merged_bar) == 28 && sizeof(czsc_fractal) == 28 &&
+        sizeof(czsc_eigen_fx) == 100 && sizeof(czsc_virtual_tail) == 24);
 }
 
 // §7.1：与同一引擎（golden 所用）逐项一致
@@ -171,7 +173,13 @@ TEST(ApiCausalConsistency)
       for (std::size_t i = 0; i < pre.p.size(); i++)
         if (pre.p[i].confirmedAt >= 0) { CHECK(pre.p[i].confirmedAt <= k && std::memcmp(&pre.p[i], &all.p[i], sizeof(czsc_pivot)) == 0); compared++; }
       for (std::size_t i = 0; i < pre.c.size(); i++)
-        if (pre.c[i].confirmedAt >= 0) CHECK(std::memcmp(&pre.c[i], &all.c[i], sizeof(czsc_center)) == 0);
+        if (pre.c[i].confirmedAt >= 0)
+        {
+          czsc_center x = pre.c[i], y = all.c[i];
+          // expansionCluster 依赖相邻下一中枢是否扩展，仅在下一中枢亦已定型时冻结
+          if (i + 1 >= pre.c.size() || pre.c[i + 1].confirmedAt < 0) x.expansionCluster = y.expansionCluster = 0;
+          CHECK(std::memcmp(&x, &y, sizeof x) == 0);
+        }
       for (std::size_t i = 0; i < pre.m.size(); i++)
         if (pre.m[i].confirmedAt >= 0)
         {
@@ -870,7 +878,9 @@ TEST(ApiParentSegmentCenters)
           if (c.confirmedAt < 0) continue;
           auto it = std::find_if(all.c.begin(), all.c.end(), [&](const auto &q) { return q.start == c.start; });
           REQUIRE(it != all.c.end());
-          CHECK(std::memcmp(&c, &*it, sizeof c) == 0);
+          czsc_center x = c, y = *it;
+          x.expansionCluster = y.expansionCluster = 0;
+          CHECK(std::memcmp(&x, &y, sizeof x) == 0);
         }
       }
       // 万位投影不得影响笔级归属与分析；线段级方案ii保持原结果。
