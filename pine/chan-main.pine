@@ -1,0 +1,1437 @@
+//@version=6
+indicator("CZSC 缠论主图 (czsc-tdx)", shorttitle="CZSC", overlay=true, max_lines_count=500, max_boxes_count=500, max_labels_count=500)
+// 1. 声明、输入与预设解析
+// 《缠中说禅教你炒股票108课》第62/67课。Builtins：三种预设共享严格笔、极值与特征序列。
+string preset = input.string("主图", "预设", options=["主图", "0 笔级", "1 线段级", "2 所属线段笔中枢", "自定义"])
+string unitInput = input.string("笔", "级别", options=["笔", "线段"], group="自定义")
+string breakInput = input.string("Keep", "起点被破", options=["Keep", "Revise", "Stroke"], group="自定义")
+string endInput = input.string("Extreme", "线段显示端点", options=["Extreme", "First", "Last"], group="自定义")
+string formationInput = input.string("Entry", "笔中枢归属", options=["Entry", "Segment"], group="自定义")
+string boxInput = input.string("Initial", "中枢显示区间", options=["Initial", "Extended"], group="自定义")
+string publicationInput = input.string("Early", "信号发布", options=["Early", "Standard"], group="自定义")
+int dbg = input.int(0, "DBG", minval=0, maxval=3, tooltip="1 合并K线与分型，2 特征序列、定型与升级，3 全部")
+bool previewInput = input.bool(true, "显示盘中虚笔")
+bool showStatus = input.bool(true, "显示状态表")
+bool checkInput = input.bool(false, "运行结构自检")
+bool custom = preset == "自定义"
+bool segmentLevel = custom ? unitInput == "线段" : preset == "1 线段级"
+bool directed = preset == "主图" or preset == "2 所属线段笔中枢"
+bool scopedFormation = not segmentLevel and (custom ? formationInput == "Segment" : directed)
+bool earlyPublication = custom ? publicationInput == "Early" : directed
+string breakPolicy = custom ? breakInput : "Keep"
+string endProjection = custom ? endInput : "Extreme"
+bool initialBox = not custom or boxInput == "Initial"
+
+// 2. 领域枚举、值记录与检查点
+// 第67/71课。原因分开保存，通达信 EigenReasonCode 才将后两种映射到相同显示码。
+enum BreakReason
+    noGap
+    gapConfirm
+    keep
+    revise
+    singleStroke
+
+type Options
+    bool segmentLevel
+    bool scoped
+    bool early
+    string startBreak
+
+type MergedBar
+    int first
+    int last
+    int highAt
+    int lowAt
+    float h
+    float l
+
+// Fractal 与 Pivot 共用极值记录；merged、fxPos 用于 RefineOne 的局部查询。
+type Pivot
+    int kind
+    int index
+    float h
+    float l
+    int fractalAt
+    int merged
+    int fxPos
+    int firstFeatureIndex = -1
+    int lastFeatureIndex = -1
+
+method clonePivot(Pivot this) =>
+    Pivot.new(this.kind, this.index, this.h, this.l, this.fractalAt, this.merged, this.fxPos, this.firstFeatureIndex, this.lastFeatureIndex)
+
+method price(Pivot this) =>
+    this.kind == 1 ? this.h : this.l
+
+type Element
+    int firstInner
+    int lastInner
+    int outer
+    int highAt
+    int lowAt
+    float h
+    float l
+
+method cloneElement(Element this) =>
+    Element.new(this.firstInner, this.lastInner, this.outer, this.highAt, this.lowAt, this.h, this.l)
+
+type FeatureSpan
+    int startBar
+    int endBar
+    float h
+    float l
+    int startPivot
+    int endPivot
+
+method cloneFeatureSpan(FeatureSpan this) =>
+    FeatureSpan.new(this.startBar, this.endBar, this.h, this.l, this.startPivot, this.endPivot)
+
+type SegmentEvidence
+    int segmentPivot
+    int pivotBar
+    int direction
+    BreakReason reason
+    int reverseConfirmBar = -1
+    FeatureSpan e1
+    FeatureSpan e2
+    FeatureSpan e3
+
+method cloneSegmentEvidence(SegmentEvidence this) =>
+    SegmentEvidence.new(this.segmentPivot, this.pivotBar, this.direction, this.reason, this.reverseConfirmBar, na(this.e1) ? na : this.e1.cloneFeatureSpan(), na(this.e2) ? na : this.e2.cloneFeatureSpan(), na(this.e3) ? na : this.e3.cloneFeatureSpan())
+
+// Horizon：无界用比可存储笔数大的哨兵表示，所有视界求并均取较大者。
+const int UNBOUNDED = 2147483647
+
+type SegmentCheckpoint
+    int start
+    int horizon
+    int outSize
+    Pivot outBack
+    int evidenceSize
+    SegmentEvidence evidenceBack
+
+type CenterCheckpoint
+    int cursor
+    int outSize
+    int horizon
+
+type ScopedCheckpoint
+    int first
+    int last
+    int direction
+    int boundary
+    int outSize
+    int cpSize
+    int horizon
+
+type Center
+    int firstPivot
+    int lastPivot
+    int start
+    int endBar
+    float zg
+    float zd
+    float gg
+    float dd
+    int direction
+
+type Movement
+    int firstCenter
+    int lastCenter
+    int direction
+
+type Strength
+    float space
+    float speed
+    float area
+
+type EnergyTables
+    float ema12
+    float ema26
+    float dea
+    array<float> difs
+    array<float> deas
+    array<float> red
+    array<float> green
+    array<float> cumulative
+
+type Signal
+    int originIndex
+    int code
+    int pivot
+    int center
+    float stop
+
+method cloneSignal(Signal this) =>
+    Signal.new(this.originIndex, this.code, this.pivot, this.center, this.stop)
+
+type SignalEvent
+    int bar
+    int eventTime
+    int originTime
+    Signal signal
+    bool revoked
+
+method clone(SignalEvent this) =>
+    SignalEvent.new(this.bar, this.eventTime, this.originTime, this.signal.cloneSignal(), this.revoked)
+
+type Breakout
+    int retest
+    int direction
+    bool third
+
+type Scan
+    int start
+    int direction
+    int limit
+    int k = 0
+    int horizon = 0
+    Element left
+
+type Boundary
+    int extreme = -1
+    int firstIndex = -1
+    int lastIndex = -1
+    int horizon = 0
+    SegmentEvidence evidence
+
+type Engine
+    Options opt
+    array<int> times
+    array<float> highs
+    array<float> lows
+    array<MergedBar> merged
+    int mergeDirection = 0
+    array<Pivot> fractals
+    array<Pivot> raw
+    array<Pivot> strokes
+    array<Pivot> segments
+    array<SegmentCheckpoint> segmentCP
+    array<SegmentEvidence> evidences
+    array<Center> centers
+    array<CenterCheckpoint> centerCP
+    array<ScopedCheckpoint> scopedCP
+    int finalScopeBar = -1
+    int finalPivots = 0
+    int finalCenters = 0
+    array<Movement> moves
+    EnergyTables energy
+    array<Signal> rawFirst
+    map<int, Signal> active
+    map<int, bool> seen
+    array<SignalEvent> recent
+    array<SignalEvent> barEvents
+    int displayedBuy = 0
+    int displayedSell = 0
+    float buyStop
+    float sellStop
+    int activeBuy = 0
+    int activeSell = 0
+    bool revoked = false
+    bool invariantOK = true
+    string invariantError = ""
+
+newEngine(bool useSegments, bool useScopes, bool early, string startBreak) =>
+    Engine e = Engine.new()
+    e.opt := Options.new(useSegments, useScopes and not useSegments, early, startBreak)
+    e.times := array.new<int>()
+    e.highs := array.new<float>()
+    e.lows := array.new<float>()
+    e.merged := array.new<MergedBar>()
+    e.fractals := array.new<Pivot>()
+    e.raw := array.new<Pivot>()
+    e.strokes := array.new<Pivot>()
+    e.segments := array.new<Pivot>()
+    e.segmentCP := array.new<SegmentCheckpoint>()
+    e.evidences := array.new<SegmentEvidence>()
+    e.centers := array.new<Center>()
+    e.centerCP := array.new<CenterCheckpoint>()
+    e.scopedCP := array.new<ScopedCheckpoint>()
+    e.moves := array.new<Movement>()
+    e.energy := EnergyTables.new(na, na, na, array.new<float>(), array.new<float>(), array.new<float>(), array.new<float>(), array.new<float>())
+    e.rawFirst := array.new<Signal>()
+    e.active := map.new<int, Signal>()
+    e.seen := map.new<int, bool>()
+    e.recent := array.new<SignalEvent>()
+    e.barEvents := array.new<SignalEvent>()
+    e
+
+// Pine 的浮点比较运算符会先舍入到小数点后九位。先对差取符号，只比较 -1、0、1。
+fCmp(float a, float b) =>
+    int(math.sign(a - b))
+
+fGt(float a, float b) =>
+    fCmp(a, b) > 0
+
+fGe(float a, float b) =>
+    fCmp(a, b) >= 0
+
+fLt(float a, float b) =>
+    fCmp(a, b) < 0
+
+fLe(float a, float b) =>
+    fCmp(a, b) <= 0
+
+// 3. 形态流：BarMerger、DetectFractals、StrokeStream、SegmentStream
+included(float ah, float al, float bh, float bl) =>
+    int highs = fCmp(bh, ah)
+    int lows = fCmp(bl, al)
+    (highs <= 0 and lows >= 0) or (highs >= 0 and lows <= 0)
+
+method mergeBar(Engine this, int idx, float h, float l) =>
+    MergedBar tail = this.merged.size() > 0 ? this.merged.last() : na
+    bool fresh = na(tail) or not included(tail.h, tail.l, h, l)
+    if fresh
+        if not na(tail)
+            this.mergeDirection := fGt(h, tail.h) ? 1 : -1
+        this.merged.push(MergedBar.new(idx, idx, idx, idx, h, l))
+    else
+        if this.mergeDirection == 0
+            this.mergeDirection := fGe(math.abs(h - tail.h), math.abs(l - tail.l)) ? 1 : -1
+        if this.mergeDirection * fCmp(h, tail.h) >= 0
+            tail.h := h
+            tail.highAt := idx
+        if this.mergeDirection * fCmp(l, tail.l) >= 0
+            tail.l := l
+            tail.lowAt := idx
+        tail.last := idx
+    fresh
+
+moreExtreme(Pivot a, Pivot b) =>
+    a.kind == 1 ? fGe(b.h, a.h) : fLe(b.l, a.l)
+
+method detectFractals(Engine this) =>
+    int n = this.merged.size()
+    Pivot fx = na
+    if n >= 3
+        MergedBar a = this.merged.get(n - 3)
+        MergedBar b = this.merged.get(n - 2)
+        MergedBar c = this.merged.last()
+        int kind = fGt(b.h, math.max(a.h, c.h)) and fGt(b.l, math.max(a.l, c.l)) ? 1 : fLt(b.h, math.min(a.h, c.h)) and fLt(b.l, math.min(a.l, c.l)) ? -1 : 0
+        if kind != 0
+            int pos = this.fractals.size()
+            fx := Pivot.new(kind, kind == 1 ? b.highAt : b.lowAt, b.h, b.l, c.first, n - 2, pos)
+            if pos > 0 and this.fractals.last().kind == kind
+                if moreExtreme(this.fractals.last(), fx)
+                    fx.fxPos := pos - 1
+                    this.fractals.set(pos - 1, fx)
+                fx := na
+            else
+                this.fractals.push(fx)
+    fx
+
+validStroke(Pivot a, Pivot b) =>
+    b.merged - a.merged >= 4 and (a.kind == -1 ? fGt(b.h, a.h) : fLt(b.l, a.l))
+
+// 第62/65课：原始端点与细化端点分表。RefineOne 在前端点后八根合并K线内验证两侧成笔。
+method strokeStream(Engine this, Pivot fx) =>
+    int n = this.raw.size()
+    int dirty = -1
+    if n == 0
+        this.raw.push(fx)
+    else
+        Pivot last = this.raw.last()
+        bool extend = fx.kind == last.kind and moreExtreme(last, fx)
+        bool appendEnd = fx.kind != last.kind and validStroke(last, fx)
+        if extend or appendEnd
+            if extend
+                this.raw.set(n - 1, fx)
+                if n >= 2
+                    this.strokes.set(n - 1, fx)
+                    dirty := n - 1
+            else
+                if n == 1
+                    this.strokes.push(last)
+                this.raw.push(fx)
+                this.strokes.push(fx)
+                dirty := n == 1 ? 0 : n
+            int i = this.raw.size() - 2
+            if i >= 1
+                Pivot prev = this.strokes.get(i - 1)
+                Pivot best = this.raw.get(i)
+                int k = prev.fxPos + 1
+                while k < fx.fxPos
+                    Pivot f = this.fractals.get(k)
+                    if f.merged > prev.merged + 8
+                        break
+                    if f.kind == best.kind and validStroke(prev, f) and validStroke(f, fx) and moreExtreme(best, f)
+                        best := f
+                    k += 1
+                if best.index != this.strokes.get(i).index
+                    dirty := i
+                this.strokes.set(i, best)
+    dirty
+
+makeElement(array<Pivot> p, int inner) =>
+    float a = p.get(inner).price()
+    float b = p.get(inner + 1).price()
+    bool firstHigh = fGe(a, b)
+    Element.new(inner, inner, inner + 1, firstHigh ? inner : inner + 1, firstHigh ? inner + 1 : inner, math.max(a, b), math.min(a, b))
+
+method mergeElement(Element this, Element other, int d) =>
+    if d * fCmp(other.h, this.h) >= 0
+        this.h := other.h
+        this.highAt := other.highAt
+    if d * fCmp(other.l, this.l) >= 0
+        this.l := other.l
+        this.lowAt := other.lowAt
+    this.outer := other.outer
+    this.lastInner := other.firstInner
+    this
+
+method readElement(Scan this, array<Pivot> p, int k) =>
+    int inner = this.start + 1 + 2 * k
+    Element result = na
+    if inner + 1 < this.limit
+        this.horizon := math.max(this.horizon, inner + 1)
+        result := makeElement(p, inner)
+    else if this.limit == p.size()
+        this.horizon := UNBOUNDED
+    result
+
+// 第67/71课 FeatureScan：转折两侧分开，第二元素可向右包含；缺口仍取第二元素原始笔。
+method nextFeature(Scan this, array<Pivot> p) =>
+    Element first = na
+    Element second = na
+    Element rawSecond = na
+    Element third = na
+    while true
+        Element mid = this.readElement(p, this.k)
+        if na(mid)
+            break
+        this.k += 1
+        if this.k == 1
+            this.left := mid
+            continue
+        Element m = mid.cloneElement()
+        int j = this.k
+        Element r = this.readElement(p, j)
+        while not na(r) and included(m.h, m.l, r.h, r.l)
+            m.mergeElement(r, this.direction)
+            j += 1
+            r := this.readElement(p, j)
+        if na(r)
+            break
+        Element left = this.left.cloneElement()
+        if included(left.h, left.l, mid.h, mid.l)
+            this.left.mergeElement(mid, this.direction)
+        else
+            this.left := mid
+        bool up = this.direction > 0
+        bool kept = up ? fCmp(m.h, mid.h) == 0 : fCmp(m.l, mid.l) == 0
+        bool turn = up ? fGt(m.h, left.h) and fLt(r.h, m.h) and fLt(r.l, m.l) : fLt(m.l, left.l) and fGt(r.l, m.l) and fGt(r.h, m.h)
+        if kept and turn
+            if up
+                m.highAt := mid.highAt
+            else
+                m.lowAt := mid.lowAt
+            first := left
+            second := m
+            rawSecond := mid
+            third := r
+            break
+    [first, second, rawSecond, third]
+
+featureSpan(array<Pivot> p, Element el) =>
+    FeatureSpan.new(p.get(el.firstInner).index, p.get(el.outer).index, el.h, el.l, el.firstInner, el.outer)
+
+findSegmentEnd(array<Pivot> p, int start, int dir) =>
+    int n = p.size()
+    Scan scan = Scan.new(start, dir, n)
+    Boundary b = Boundary.new()
+    while true
+        [f, m, rawMid, r] = scan.nextFeature(p)
+        if na(m)
+            b.horizon := UNBOUNDED
+            break
+        int tip = dir > 0 ? m.highAt : m.lowAt
+        float px = p.get(tip).price()
+        bool extreme = true
+        int k = start + 1
+        while k < tip
+            if dir * fCmp(p.get(k).price(), px) > 0
+                extreme := false
+                break
+            k += 2
+        if not extreme
+            continue
+        bool gap = fGt(f.l, rawMid.h) or fGt(rawMid.l, f.h)
+        int rev = -1
+        if gap
+            int stopAt = tip + 2
+            while stopAt < n and dir * fCmp(p.get(stopAt).price(), px) <= 0
+                stopAt += 2
+            Scan reverseScan = Scan.new(tip, -dir, math.min(n, stopAt + 1))
+            [rf, rm, rr, rt] = reverseScan.nextFeature(p)
+            b.horizon := math.max(b.horizon, reverseScan.horizon)
+            if na(rt)
+                b.horizon := math.max(b.horizon, stopAt < n ? stopAt : UNBOUNDED)
+                continue
+            rev := p.get(rt.outer).fractalAt
+        b.extreme := tip
+        b.firstIndex := p.get(m.firstInner).index
+        b.lastIndex := p.get(m.lastInner).index
+        b.evidence := SegmentEvidence.new(-1, p.get(tip).index, dir, gap ? BreakReason.gapConfirm : BreakReason.noGap, rev, featureSpan(p, f), featureSpan(p, m), featureSpan(p, r))
+        b.horizon := math.max(b.horizon, scan.horizon)
+        break
+    b
+
+threeBand(array<Pivot> p, int i) =>
+    float a = p.get(i).price()
+    float b = p.get(i + 1).price()
+    float c = p.get(i + 2).price()
+    float d = p.get(i + 3).price()
+    [math.min(math.max(a, b), math.max(b, c), math.max(c, d)), math.max(math.min(a, b), math.min(b, c), math.min(c, d))]
+
+firstThreeOverlap(array<Pivot> p, int i) =>
+    [zg, zd] = threeBand(p, i)
+    fLe(zd, zg)
+
+method pushBreak(Engine this, int at, int dir, BreakReason reason) =>
+    Pivot tip = this.strokes.get(at).clonePivot()
+    this.segments.push(tip)
+    this.evidences.push(SegmentEvidence.new(this.segments.size() - 1, tip.index, dir, reason))
+
+method segmentStream(Engine this, int dirty) =>
+    array<Pivot> p = this.strokes
+    array<Pivot> out = this.segments
+    array<SegmentCheckpoint> cps = this.segmentCP
+    int n = p.size()
+    while cps.size() > 0 and cps.last().horizon >= dirty
+        cps.pop()
+    int start = 0
+    int hz = 0
+    int keep = cps.size() == 0 ? 0 : cps.last().outSize - 1
+    // 返回可安全重算的最早位置；即使 Revise 只修改尾值，亦可驱动结构层撤销。
+    if cps.size() > 0
+        SegmentCheckpoint cp = cps.pop()
+        start := cp.start
+        hz := cp.horizon
+        while out.size() > cp.outSize
+            out.pop()
+        out.set(out.size() - 1, cp.outBack.clonePivot())
+        while this.evidences.size() > cp.evidenceSize
+            this.evidences.pop()
+        if cp.evidenceSize > 0
+            this.evidences.set(cp.evidenceSize - 1, cp.evidenceBack.cloneSegmentEvidence())
+    else
+        out.clear()
+        this.evidences.clear()
+        while start + 3 < n
+            hz := start + 3
+            if firstThreeOverlap(p, start)
+                out.push(p.get(start).clonePivot())
+                break
+            start += 1
+    while start + 3 < n
+        int count = this.evidences.size()
+        cps.push(SegmentCheckpoint.new(start, hz, out.size(), out.last().clonePivot(), count, count == 0 ? na : this.evidences.last().cloneSegmentEvidence()))
+        int dir = -p.get(start).kind
+        Boundary b = findSegmentEnd(p, start, dir)
+        hz := math.max(hz, b.horizon)
+        int limit = b.extreme < 0 ? n : b.extreme + 1
+        int extreme = start
+        int firstBreak = -1
+        int k = start + 2
+        while k < limit
+            hz := math.max(hz, k)
+            if dir * fCmp(p.get(k).price(), p.get(extreme).price()) < 0
+                extreme := k
+                if firstBreak < 0
+                    firstBreak := k
+            k += 2
+        if extreme != start and out.size() > 1 and this.opt.startBreak != "Revise"
+            int top = start + 1
+            k := start + 3
+            while k < firstBreak
+                if moreExtreme(p.get(top), p.get(k))
+                    top := k
+                k += 2
+            if top >= start + 3
+                hz := math.max(hz, start + 3)
+                if firstThreeOverlap(p, start)
+                    this.pushBreak(top, dir, BreakReason.keep)
+                    start := top
+                    if this.opt.startBreak == "Stroke" and firstBreak == top + 1
+                        this.pushBreak(firstBreak, -dir, BreakReason.singleStroke)
+                        start := firstBreak
+                    continue
+        if extreme != start
+            Pivot tip = p.get(extreme).clonePivot()
+            out.set(out.size() - 1, tip)
+            if count > 0
+                SegmentEvidence old = this.evidences.last()
+                this.evidences.set(count - 1, SegmentEvidence.new(old.segmentPivot, tip.index, old.direction, BreakReason.revise))
+            start := extreme
+            continue
+        if b.extreme <= start
+            break
+        hz := math.max(hz, start + 3)
+        if not firstThreeOverlap(p, start)
+            break
+        Pivot tip = p.get(b.extreme).clonePivot()
+        tip.firstFeatureIndex := b.firstIndex
+        tip.lastFeatureIndex := b.lastIndex
+        out.push(tip)
+        SegmentEvidence ev = b.evidence.cloneSegmentEvidence()
+        ev.segmentPivot := out.size() - 1
+        this.evidences.push(ev)
+        start := b.extreme
+    keep
+
+// 4. 结构流：CenterStream、CenterScopes、UpdateMovements、CenterExtendedUpgrade
+pivotPosition(array<Pivot> p, int bar) =>
+    int lo = 0
+    int hi = p.size()
+    while lo < hi
+        int mid = int((lo + hi) / 2)
+        if p.get(mid).index < bar
+            lo := mid + 1
+        else
+            hi := mid
+    lo
+
+// 第67/71课 HorizonAfter：第 k 个端点不再是末元素时的首个检查点。
+parentBoundary(array<SegmentCheckpoint> cps, int k) =>
+    int lo = 0
+    int hi = cps.size()
+    while lo < hi
+        int mid = int((lo + hi) / 2)
+        if cps.get(mid).outSize <= k + 1
+            lo := mid + 1
+        else
+            hi := mid
+    lo < cps.size() ? cps.get(lo).horizon : UNBOUNDED
+
+segmentFinalCount(array<SegmentCheckpoint> cps, int finalStrokes) =>
+    int k = cps.size() - 1
+    while k >= 0 and cps.get(k).horizon >= finalStrokes
+        k -= 1
+    k >= 0 ? cps.get(k).outSize - 1 : 0
+
+method extendCenter(Center this, array<Pivot> p, int k) =>
+    float a = p.get(k).price()
+    Pivot tip = p.get(k + 1)
+    float b = tip.price()
+    float h = math.max(a, b)
+    float l = math.min(a, b)
+    bool overlap = fLe(l, this.zg) and fGe(h, this.zd)
+    if overlap
+        this.gg := math.max(this.gg, h)
+        this.dd := math.min(this.dd, l)
+        this.endBar := tip.index
+        this.lastPivot := k + 1
+    overlap
+
+// 第17/18/20课 CenterStream::Run：三段公共交集固定，延伸仅扩张 GG/DD。
+method runCenters(Engine this, array<Pivot> p, int cursor, int limit, int direction, bool closed, int horizon) =>
+    int i = cursor
+    int hz = horizon
+    while i + 3 <= limit
+        if direction != 0 and p.get(i).kind != direction
+            i += 1
+            continue
+        this.centerCP.push(CenterCheckpoint.new(i, this.centers.size(), hz))
+        hz := math.max(hz, i + 3)
+        [zg, zd] = threeBand(p, i)
+        if fGt(zd, zg)
+            i += direction == 0 ? 1 : 2
+            continue
+        int d = direction == 0 ? -p.get(i - 1).kind : direction
+        float a = p.get(i).price()
+        float b = p.get(i + 1).price()
+        float c = p.get(i + 2).price()
+        float e = p.get(i + 3).price()
+        Center z = Center.new(i, i + 3, p.get(i).index, p.get(i + 3).index, zg, zd, math.max(a, b, c, e), math.min(a, b, c, e), d)
+        int k = i + 3
+        bool previousLeave = false
+        bool ended = false
+        while k + 1 <= limit
+            hz := math.max(hz, k + 1)
+            if z.extendCenter(p, k)
+                k += 1
+                continue
+            Pivot tip = p.get(k + 1)
+            int dir = fCmp(tip.price(), p.get(k).price())
+            bool leave = (dir > 0 and tip.kind == 1 and fGt(tip.h, zg)) or (dir < 0 and tip.kind == -1 and fLt(tip.l, zd))
+            if leave and k + 2 > limit and not closed
+                hz := UNBOUNDED
+            if leave and k + 2 <= limit
+                hz := math.max(hz, k + 2)
+                Pivot retest = p.get(k + 2)
+                if dir * fCmp(retest.price(), tip.price()) < 0
+                    if dir > 0 ? fGe(retest.l, zg) : fLe(retest.h, zd)
+                        ended := true
+                        break
+                    z.extendCenter(p, k + 1)
+                    k += 2
+                    continue
+            previousLeave := true
+            ended := true
+            break
+        if not ended
+            hz := closed ? math.max(hz, limit) : UNBOUNDED
+        if previousLeave and k > i + 3
+            z.lastPivot := k - 1
+            z.endBar := p.get(k - 1).index
+            z.gg := a
+            z.dd := a
+            for j = i + 1 to k - 1
+                float px = p.get(j).price()
+                z.gg := math.max(z.gg, px)
+                z.dd := math.min(z.dd, px)
+            i := k
+        else
+            i := k + 1
+        this.centers.push(z)
+    closed and p.size() >= 4 ? hz : UNBOUNDED
+
+method entryCenters(Engine this, array<Pivot> p, int dirty) =>
+    while this.centerCP.size() > 0 and this.centerCP.last().horizon >= dirty
+        this.centerCP.pop()
+    int i = 1
+    int hz = 0
+    int keep = 0
+    if this.centerCP.size() > 0
+        CenterCheckpoint cp = this.centerCP.pop()
+        i := cp.cursor
+        keep := cp.outSize
+        hz := cp.horizon
+    while this.centers.size() > keep
+        this.centers.pop()
+    this.runCenters(p, i, p.size() - 1, 0, false, hz)
+    keep
+
+// CenterScopes / CenterStream::UpdateScoped：闭合父段两端、方向、确认终点的读取视界均参与复用。
+// 父段可在终点之后数笔才确认。未闭合父段的中枢始终依赖数据尽头。
+method updateScoped(Engine this, array<Pivot> p, int dirty) =>
+    array<Pivot> seg = this.segments
+    int n = seg.size()
+    int reuse = 0
+    while reuse < this.scopedCP.size() and reuse + 1 < n
+        ScopedCheckpoint cp = this.scopedCP.get(reuse)
+        int bound = parentBoundary(this.segmentCP, reuse + 1)
+        if cp.horizon >= dirty or bound >= dirty or bound != cp.boundary or cp.last >= p.size()
+            break
+        if p.get(cp.first).index != seg.get(reuse).index or p.get(cp.last).index != seg.get(reuse + 1).index or cp.direction != -seg.get(reuse).kind
+            break
+        reuse += 1
+    while this.scopedCP.size() > reuse
+        this.scopedCP.pop()
+    ScopedCheckpoint last = reuse > 0 ? this.scopedCP.last() : na
+    int keep = reuse > 0 ? last.outSize : 0
+    int hz = reuse > 0 ? last.horizon : 0
+    int cpSize = reuse > 0 ? last.cpSize : 0
+    while this.centerCP.size() > cpSize
+        this.centerCP.pop()
+    while this.centers.size() > keep
+        this.centers.pop()
+    int si = reuse
+    while si < n
+        bool closed = si + 1 < n
+        int first = pivotPosition(p, seg.get(si).index)
+        int endPos = closed ? pivotPosition(p, seg.get(si + 1).index) : p.size() - 1
+        if first < endPos
+            int dir = -seg.get(si).kind
+            int bound = closed ? parentBoundary(this.segmentCP, si + 1) : UNBOUNDED
+            hz := this.runCenters(p, first + 1, endPos, dir, closed, closed ? hz : UNBOUNDED)
+            hz := math.max(hz, endPos, bound)
+            this.centerCP.push(CenterCheckpoint.new(endPos, this.centers.size(), hz))
+            this.scopedCP.push(ScopedCheckpoint.new(first, endPos, dir, bound, this.centers.size(), this.centerCP.size(), hz))
+        si += 1
+    int stable = segmentFinalCount(this.segmentCP, math.max(0, p.size() - 2))
+    this.finalScopeBar := stable >= 2 ? seg.get(stable - 1).index : -1
+    keep
+
+relate(Center a, Center b) =>
+    fGt(b.dd, a.gg) ? 1 : fLt(b.gg, a.dd) ? -1 : 0
+
+// 第17/20课 UpdateMovements：走势在下一中枢关系处截止，重建时须连同前一组考虑。
+method updateMovements(Engine this, int dirtyCenter) =>
+    int from = this.centers.size()
+    while this.moves.size() > 0 and this.moves.last().lastCenter + 1 >= dirtyCenter
+        Movement old = this.moves.pop()
+        from := old.firstCenter
+    int i = this.moves.size() == 0 ? 0 : this.moves.last().lastCenter + 1
+    from := math.min(from, i)
+    while i < this.centers.size()
+        int j = i
+        int dir = i + 1 < this.centers.size() ? relate(this.centers.get(i), this.centers.get(i + 1)) : 0
+        if dir != 0
+            j += 1
+            while j + 1 < this.centers.size() and relate(this.centers.get(j), this.centers.get(j + 1)) == dir
+                j += 1
+        this.moves.push(Movement.new(i, j, dir))
+        i := j + 1
+    from
+
+centerExtendedUpgrade(Center z) =>
+    z.lastPivot - z.firstPivot >= 9
+
+// CenterStream::FinalCount：笔视界已稳定且中枢终点在已定型父段范围内，才能定型。
+method centerFinalCount(Engine this) =>
+    int lo = 0
+    int hi = this.centerCP.size()
+    while lo < hi
+        int mid = int((lo + hi) / 2)
+        if this.centerCP.get(mid).horizon < this.finalPivots
+            lo := mid + 1
+        else
+            hi := mid
+    int count = lo == 0 ? 0 : this.centerCP.get(lo - 1).outSize
+    if this.opt.scoped
+        while count > 0 and this.centers.get(count - 1).endBar > this.finalScopeBar
+            count -= 1
+    count
+
+// 5. 动力学：EnergyTables、MeasureStrength、MeasureDivergence
+// C++ 行情和各步 EMA 运算为 IEEE binary32。按二进制尾数就近取偶，避免临界背驰随累计误差翻转。
+f32(float x) =>
+    float result = x
+    if math.sign(x) != 0
+        float ax = math.abs(x)
+        int power = int(math.floor(math.log(ax) / math.log(2)))
+        float base = math.pow(2, power)
+        float quantum = math.pow(2, math.max(-149, power - (fLt(ax / base, 1) ? 1 : 0) - 23))
+        float q = ax / quantum
+        int floorQ = int(math.floor(q))
+        float fraction = q - floorQ
+        int half = fCmp(fraction, 0.5)
+        int rounded = floorQ + (half > 0 or (half == 0 and floorQ % 2 == 1) ? 1 : 0)
+        result := math.sign(x) * rounded * quantum
+    result
+
+emaNext(float value, float prev, float alpha, float beta) =>
+    f32(f32(value * alpha) + f32(prev * beta))
+
+// 第15/24课 BuildEnergyTables / AppendBarInputs：首价初始化快慢线，首 DIF 初始化 DEA。
+method append(EnergyTables this, float px) =>
+    bool first = this.red.size() == 0
+    this.ema12 := first ? px : emaNext(px, this.ema12, 0.1538461595773697, 0.8461538553237915)
+    this.ema26 := first ? px : emaNext(px, this.ema26, 0.07407407462596893, 0.9259259104728699)
+    float dif = f32(this.ema12 - this.ema26)
+    this.dea := first ? dif : emaNext(dif, this.dea, 0.20000000298023224, 0.800000011920929)
+    float hist = f32(2 * f32(dif - this.dea))
+    this.difs.push(dif)
+    this.deas.push(this.dea)
+    this.cumulative.push(f32((first ? 0 : this.cumulative.last()) + hist))
+    this.red.push(f32((first ? 0 : this.red.last()) + math.max(0, hist)))
+    this.green.push(f32((first ? 0 : this.green.last()) - math.min(0, hist)))
+
+measureStrength(EnergyTables t, Pivot a, Pivot b) =>
+    float space = f32(math.abs(b.price() - a.price()))
+    bool colored = fCmp(t.red.get(a.index), 0) != 0 or fCmp(t.red.get(b.index), 0) != 0 or fCmp(t.green.get(a.index), 0) != 0 or fCmp(t.green.get(b.index), 0) != 0
+    array<float> sums = not colored ? t.cumulative : fGt(b.price(), a.price()) ? t.red : t.green
+    Strength.new(space, f32(space / math.max(1, b.index - a.index)), f32(math.abs(sums.get(b.index) - sums.get(a.index))))
+
+measureDivergence(EnergyTables t, Pivot ps, Pivot pe, Pivot cs, Pivot ce, int dir) =>
+    Strength prev = measureStrength(t, ps, pe)
+    Strength curr = measureStrength(t, cs, ce)
+    bool extreme = dir > 0 ? fGt(ce.h, pe.h) : fLt(ce.l, pe.l)
+    extreme and ((fLt(curr.space, prev.space) and fLt(curr.speed, prev.speed)) or (fGt(curr.area, 0) and fGt(prev.area, 0) and fLt(curr.area, prev.area)))
+
+// 6. 信号与因果事件流：SignalStream 与 RecentLiveSignals
+centerAt(array<Center> centers, int at) =>
+    int lo = 0
+    int hi = centers.size()
+    while lo < hi
+        int mid = int((lo + hi) / 2)
+        if centers.get(mid).firstPivot <= at
+            lo := mid + 1
+        else
+            hi := mid
+    lo - 1
+
+// 第21/24/37课 FirstAt / LocateSegments：最后同向趋势必须止于当前中枢，
+// c 从末次回到 B 后起算；定位失败回退到 B 前最近同向笔与末笔。
+firstAt(Engine e, array<Pivot> p, int at) =>
+    Signal result = na
+    Pivot tip = p.get(at)
+    int dir = tip.kind
+    int ci = centerAt(e.centers, at)
+    if at >= 4 and ci > 0
+        Center z = e.centers.get(ci)
+        int lo = 0
+        int hi = e.moves.size()
+        while lo < hi
+            int mid = int((lo + hi) / 2)
+            if e.moves.get(mid).lastCenter < ci
+                lo := mid + 1
+            else
+                hi := mid
+        Movement m = e.moves.get(lo)
+        bool trend = m.lastCenter == ci and m.direction == dir and m.firstCenter < ci
+        if trend and (dir < 0 ? fLt(tip.l, z.zd) : fGt(tip.h, z.zg))
+            int cs = at - 1
+            while cs >= z.firstPivot
+                Pivot x = p.get(cs)
+                if x.kind == -dir and (dir > 0 ? fLe(x.l, z.zg) : fGe(x.h, z.zd))
+                    break
+                cs -= 1
+            bool extreme = cs >= z.firstPivot
+            int k = cs + 1
+            while extreme and k < at
+                Pivot x = p.get(k)
+                if x.kind == dir and moreExtreme(tip, x)
+                    extreme := false
+                k += 1
+            int ps = e.centers.get(ci - 1).lastPivot
+            int pe = z.firstPivot
+            bool located = extreme and ps < pe and p.get(ps).kind == -dir and dir * fCmp(p.get(pe).price(), p.get(ps).price()) > 0
+            if not located and p.get(at - 1).kind == -dir
+                int j = math.min(at - 2, z.firstPivot - 2)
+                while j >= 0
+                    if dir * fCmp(p.get(j + 1).price(), p.get(j).price()) > 0
+                        ps := j
+                        pe := j + 1
+                        cs := at - 1
+                        located := true
+                        break
+                    j -= 1
+            if located and p.get(ps).kind == -dir and p.get(pe).kind == dir and measureDivergence(e.energy, p.get(ps), p.get(pe), p.get(cs), tip, dir)
+                result := Signal.new(tip.index, dir < 0 ? 1 : 11, at, ci, tip.price())
+    result
+
+// 第20课 BreakoutFor：只取第一次离开及回试；回踩等于 ZG、回抽等于 ZD 均成立。
+breakoutFor(array<Pivot> p, Center z) =>
+    Breakout b = na
+    int j = z.lastPivot + 1
+    while j < p.size()
+        Pivot a = p.get(j - 1)
+        Pivot x = p.get(j)
+        int d = fCmp(x.price(), a.price())
+        int dir = 0
+        int retest = j
+        if a.kind == -1 and fLt(a.l, z.zd)
+            if d >= 0
+                dir := -1
+        else if a.kind == 1 and fGt(a.h, z.zg)
+            if d <= 0
+                dir := 1
+        else
+            dir := d > 0 and x.kind == 1 and fGt(x.h, z.zg) ? 1 : d < 0 and x.kind == -1 and fLt(x.l, z.zd) ? -1 : 0
+            if dir != 0
+                retest += 1
+                while retest < p.size() and p.get(retest).kind != -dir
+                    retest += 1
+        if dir != 0
+            if retest < p.size()
+                Pivot r = p.get(retest)
+                b := Breakout.new(retest, dir, dir > 0 ? fGe(r.l, z.zg) : fLe(r.h, z.zd))
+            break
+        j += 1
+    b
+
+thirdFrom(array<Pivot> p, Center z, int ci, Breakout b) =>
+    Signal.new(p.get(b.retest).index, b.direction > 0 ? 3 : 13, b.retest, ci, b.direction > 0 ? z.zg : z.zd)
+
+secondFrom(array<Pivot> p, array<Center> centers, Signal f) =>
+    Signal s = na
+    int k = f.pivot + 2
+    if k < p.size()
+        Pivot tip = p.get(k)
+        bool buy = f.code == 1
+        if p.get(k - 1).kind == (buy ? 1 : -1) and tip.kind == (buy ? -1 : 1) and (buy ? fGe(tip.l, f.stop) : fLe(tip.h, f.stop))
+            s := Signal.new(tip.index, buy ? 2 : 12, k, centerAt(centers, k), tip.price())
+    s
+
+// 第21课 GroupSurvivors：严格更极端者淘汰其他候选；相差小于 1e-4 又有更早者亦淘汰。
+// 原始候选按端点排序，同中枢连续，跨中枢无须比较。
+groupSurvivors(array<Signal> raw) =>
+    array<Signal> kept = array.new<Signal>()
+    int i = 0
+    while i < raw.size()
+        int endPos = i + 1
+        while endPos < raw.size() and raw.get(endPos).center == raw.get(i).center
+            endPos += 1
+        for a = i to endPos - 1
+            Signal f = raw.get(a)
+            bool ok = true
+            for j = i to endPos - 1
+                Signal g = raw.get(j)
+                if g.code == f.code and ((f.code == 1 ? fLt(g.stop, f.stop) : fGt(g.stop, f.stop)) or (j < a and fLt(math.abs(g.stop - f.stop), 0.0001)))
+                    ok := false
+                    break
+            if ok
+                kept.push(f)
+        i := endPos
+    kept
+
+signalKey(Signal s) =>
+    s.originIndex * 16 + s.code
+
+priority(int code) =>
+    code % 10 == 1 ? 30 : code % 10 == 3 ? 20 : 10
+
+putCandidate(map<int, Signal> candidates, Signal s) =>
+    if not na(s) and not candidates.contains(signalKey(s))
+        candidates.put(signalKey(s), s)
+
+// 输入范围可保守扩大；rawFirst 只保留实际命中的候选，其余不占分组扫描范围。
+method signalStream(Engine this, array<Pivot> p, int dirty, int idx, int barTime) =>
+    while this.rawFirst.size() > 0 and this.rawFirst.last().pivot >= dirty
+        this.rawFirst.pop()
+    int k = math.max(dirty, 4)
+    while k < p.size()
+        Signal f = firstAt(this, p, k)
+        if not na(f)
+            this.rawFirst.push(f)
+        k += 1
+    map<int, Signal> candidates = map.new<int, Signal>()
+    for f in groupSurvivors(this.rawFirst)
+        putCandidate(candidates, f)
+        putCandidate(candidates, secondFrom(p, this.centers, f))
+    for [ci, z] in this.centers
+        Breakout b = breakoutFor(p, z)
+        if not na(b) and b.third
+            putCandidate(candidates, thirdFrom(p, z, ci, b))
+    array<int> keys = candidates.keys()
+    keys.sort()
+    // 先发布再撤销，两批内部均按 (originIndex, type) 排序。已发事件拥有独立值副本。
+    for key in keys
+        Signal s = candidates.get(key)
+        bool live = this.active.contains(key)
+        bool eligible = this.opt.early ? live or (s.pivot == p.size() - 1 and not this.seen.contains(key)) : s.pivot + 1 < p.size()
+        if eligible
+            Signal frozen = s.cloneSignal()
+            if this.opt.early
+                frozen.stop := live ? this.active.get(key).stop : p.get(s.pivot).price()
+            this.active.put(key, frozen)
+            if not live
+                this.barEvents.push(SignalEvent.new(idx, barTime, this.times.get(s.originIndex), frozen.cloneSignal(), false))
+                if this.opt.early
+                    this.seen.put(key, true)
+        else
+            candidates.remove(key)
+    array<int> activeKeys = this.active.keys()
+    activeKeys.sort()
+    for key in activeKeys
+        if not candidates.contains(key)
+            Signal old = this.active.remove(key)
+            this.barEvents.push(SignalEvent.new(idx, barTime, this.times.get(old.originIndex), old.cloneSignal(), true))
+    this.barEvents.size()
+
+method recentLiveSignals(Engine this, int idx) =>
+    SignalEvent winner = na
+    for ev in this.barEvents
+        if not ev.revoked and (na(winner) or priority(ev.signal.code) >= priority(winner.signal.code))
+            winner := ev
+    this.displayedBuy := 0
+    this.displayedSell := 0
+    this.buyStop := na
+    this.sellStop := na
+    this.revoked := false
+    if not na(winner)
+        this.recent.push(winner.clone())
+        if winner.signal.code <= 3
+            this.displayedBuy := winner.signal.code
+            this.buyStop := winner.signal.stop
+        else
+            this.displayedSell := winner.signal.code
+            this.sellStop := winner.signal.stop
+    for ev in this.barEvents
+        if ev.revoked
+            this.revoked := true
+            int i = this.recent.size() - 1
+            while i >= 0
+                if signalKey(this.recent.get(i).signal) == signalKey(ev.signal)
+                    this.recent.remove(i)
+                i -= 1
+    while this.recent.size() > 0 and idx - this.recent.first().bar >= 3
+        this.recent.shift()
+    this.activeBuy := 0
+    this.activeSell := 0
+    for ev in this.recent
+        if ev.signal.code <= 3
+            this.activeBuy := ev.signal.code
+        else
+            this.activeSell := ev.signal.code
+    this.recent.size()
+
+// 7. 绘图池、调试投影、状态表与告警
+// 池按层独占配额。使用原始 bar 的时间戳，避免 bar_index 的历史坐标限制。
+const int STROKE_LINE_CAP = 320
+const int SEGMENT_LINE_CAP = 160
+const int VIRTUAL_LINE_CAP = 1
+const int CENTER_BOX_CAP = 120
+const int MERGED_BOX_CAP = 180
+const int FEATURE_BOX_CAP = 180
+const int FRACTAL_LABEL_CAP = 200
+const int EIGEN_LABEL_CAP = 120
+const int UNFINALIZED_LABEL_CAP = 60
+const int UPGRADE_LABEL_CAP = 60
+
+resizeLines(array<line> ids, int count, color col, int width, string style) =>
+    while ids.size() > count
+        line.delete(ids.pop())
+    while ids.size() < count
+        ids.push(line.new(int(na), float(na), int(na), float(na), xloc=xloc.bar_time, color=col, width=width, style=style))
+    ids.size()
+
+resizeBoxes(array<box> ids, int count, color col) =>
+    while ids.size() > count
+        box.delete(ids.pop())
+    while ids.size() < count
+        ids.push(box.new(int(na), float(na), int(na), float(na), xloc=xloc.bar_time, border_color=col, bgcolor=color.new(col, 100)))
+    ids.size()
+
+resizeLabels(array<label> ids, int count) =>
+    while ids.size() > count
+        label.delete(ids.pop())
+    while ids.size() < count
+        ids.push(label.new(int(na), float(na), "", xloc=xloc.bar_time, style=label.style_none, size=size.tiny))
+    ids.size()
+
+displayIndex(Pivot p, string projection) =>
+    projection == "First" and p.firstFeatureIndex >= 0 ? p.firstFeatureIndex : projection == "Last" and p.lastFeatureIndex >= 0 ? p.lastFeatureIndex : p.index
+
+chartPrice(Engine e, int idx, int kind) =>
+    kind > 0 ? e.highs.get(idx) : e.lows.get(idx)
+
+drawPath(Engine e, array<Pivot> p, string projection, array<line> ids, int budget, color col, int width) =>
+    int count = math.max(0, math.min(budget, p.size() - 1))
+    resizeLines(ids, count, col, width, line.style_solid)
+    for [k, id] in ids
+        int i = p.size() - count - 1 + k
+        Pivot a = p.get(i)
+        Pivot b = p.get(i + 1)
+        int ai = displayIndex(a, projection)
+        int bi = displayIndex(b, projection)
+        id.set_xy1(e.times.get(ai), chartPrice(e, ai, a.kind))
+        id.set_xy2(e.times.get(bi), chartPrice(e, bi, b.kind))
+    count
+
+placeBox(Engine e, box id, int a, int b, float h, float l) =>
+    id.set_lefttop(e.times.get(a), h)
+    id.set_rightbottom(e.times.get(b), l)
+
+drawCenters(Engine e, array<Pivot> p, array<box> ids) =>
+    int count = math.min(CENTER_BOX_CAP, e.centers.size())
+    resizeBoxes(ids, count, color.fuchsia)
+    for [k, id] in ids
+        Center z = e.centers.get(e.centers.size() - count + k)
+        placeBox(e, id, z.start, initialBox ? p.get(z.firstPivot + 3).index : z.endBar, z.zg, z.zd)
+    count
+
+drawMerged(Engine e, bool enabled, array<box> ids) =>
+    int count = enabled ? math.min(MERGED_BOX_CAP, e.merged.size()) : 0
+    resizeBoxes(ids, count, color.aqua)
+    for [k, id] in ids
+        MergedBar b = e.merged.get(e.merged.size() - count + k)
+        placeBox(e, id, b.first, b.last, b.h, b.l)
+    count
+
+// 第67/71课 WriteFeatureSpan：先按证据顺序用 e1/e3 填空，再按证据顺序以 e2 覆盖。
+// 端点切成互不重叠的闭区间，同一元素的连续片段合并后再取最近 180 个。
+featureRuns(array<SegmentEvidence> evidences) =>
+    array<FeatureSpan> runs = array.new<FeatureSpan>()
+    array<FeatureSpan> spans = array.new<FeatureSpan>()
+    for ev in evidences
+        if not na(ev.e2)
+            spans.push(ev.e1)
+            spans.push(ev.e3)
+    int coreStart = spans.size()
+    for ev in evidences
+        if not na(ev.e2)
+            spans.push(ev.e2)
+    if spans.size() > 0
+        // 从右向左扫描边界。每对边界之间的覆盖集合不变，不必逐根分配槽位。
+        array<int> edges = array.new<int>()
+        for s in spans
+            edges.push(s.startBar)
+            edges.push(s.endBar + 1)
+        array<int> ordered = edges.sort_indices(order.descending)
+        array<int> covering = array.new<int>()
+        int k = 0
+        int lastId = -1
+        while k < ordered.size()
+            int right = edges.get(ordered.get(k))
+            while k < ordered.size() and edges.get(ordered.get(k)) == right
+                int edge = ordered.get(k)
+                int id = int(edge / 2)
+                if edge % 2 == 1
+                    covering.push(id)
+                else
+                    covering.remove(covering.indexof(id))
+                k += 1
+            if k == ordered.size() or covering.size() == 0
+                lastId := -1
+                continue
+            int left = edges.get(ordered.get(k))
+            int id = covering.max()
+            if id < coreStart
+                id := covering.min()
+            if id == lastId
+                FeatureSpan run = runs.last()
+                run.startBar := left
+            else
+                if runs.size() >= FEATURE_BOX_CAP
+                    break
+                FeatureSpan run = spans.get(id).cloneFeatureSpan()
+                run.startBar := left
+                run.endBar := right - 1
+                runs.push(run)
+            lastId := id
+    runs
+
+drawFeatures(Engine e, bool enabled, array<box> ids) =>
+    array<FeatureSpan> spans = enabled ? featureRuns(e.evidences) : array.new<FeatureSpan>()
+    resizeBoxes(ids, spans.size(), color.blue)
+    for [i, id] in ids
+        FeatureSpan s = spans.get(i)
+        placeBox(e, id, s.startBar, s.endBar, s.h, s.l)
+    spans.size()
+
+eigenCode(BreakReason reason) =>
+    switch reason
+        BreakReason.noGap => 1
+        BreakReason.gapConfirm => 2
+        BreakReason.keep => 3
+        => 4
+
+drawCodes(Engine e, map<int, int> codes, array<label> ids, int budget, bool fractal) =>
+    array<int> bars = codes.keys()
+    bars.sort(order.descending)
+    resizeLabels(ids, math.min(budget, bars.size()))
+    for [i, id] in ids
+        int bar = bars.get(i)
+        int code = codes.get(bar)
+        int magnitude = math.abs(code)
+        string caption = fractal ? (magnitude == 1 ? (code > 0 ? "顶" : "底") : "成") : magnitude == 1 ? "无缺" : magnitude == 2 ? "缺确" : magnitude == 3 ? "破起" : magnitude == 4 ? "修/笔" : "反确"
+        color ink = fractal ? (magnitude == 1 ? color.aqua : color.gray) : magnitude == 1 ? color.white : magnitude == 2 ? color.yellow : magnitude == 21 ? color.aqua : color.fuchsia
+        id.set_xy(e.times.get(bar), chartPrice(e, bar, code))
+        id.set_style(code > 0 ? label.style_label_down : label.style_label_up)
+        id.set_color(color.new(ink, 100))
+        id.set_textcolor(ink)
+        id.set_text(caption)
+        id.set_tooltip(str.tostring(code))
+    ids.size()
+
+drawFractals(Engine e, bool enabled, array<label> ids) =>
+    map<int, int> codes = map.new<int, int>()
+    if enabled
+        int start = math.max(0, e.fractals.size() - FRACTAL_LABEL_CAP - 1)
+        int k = start
+        while k < e.fractals.size()
+            Pivot f = e.fractals.get(k)
+            codes.put(f.index, f.kind)
+            k += 1
+        k := start
+        while k < e.fractals.size()
+            Pivot f = e.fractals.get(k)
+            if not codes.contains(f.fractalAt)
+                codes.put(f.fractalAt, 2 * f.kind)
+            k += 1
+    drawCodes(e, codes, ids, FRACTAL_LABEL_CAP, true)
+
+drawEigen(Engine e, bool enabled, array<label> ids) =>
+    map<int, int> codes = map.new<int, int>()
+    if enabled
+        for ev in e.evidences
+            codes.put(ev.pivotBar, eigenCode(ev.reason) * ev.direction)
+        for ev in e.evidences
+            if ev.reverseConfirmBar >= 0 and not codes.contains(ev.reverseConfirmBar)
+                codes.put(ev.reverseConfirmBar, 21 * ev.direction)
+    drawCodes(e, codes, ids, EIGEN_LABEL_CAP, false)
+
+placeMark(Engine e, label id, int bar, int kind, string caption, color ink, string tip) =>
+    id.set_xy(e.times.get(bar), chartPrice(e, bar, kind))
+    id.set_style(kind > 0 ? label.style_label_down : label.style_label_up)
+    id.set_text(caption)
+    id.set_textcolor(ink)
+    id.set_color(color.new(ink, 100))
+    id.set_tooltip(tip)
+
+drawUnfinalized(Engine e, array<Pivot> p, bool enabled, array<label> ids) =>
+    int count = enabled ? math.min(UNFINALIZED_LABEL_CAP, p.size() - e.finalPivots) : 0
+    resizeLabels(ids, count)
+    for [i, id] in ids
+        Pivot tip = p.get(p.size() - count + i)
+        placeMark(e, id, displayIndex(tip, endProjection), tip.kind, "未定", color.gray, "-1")
+    count
+
+drawUpgrades(Engine e, array<Pivot> p, bool enabled, array<label> ids) =>
+    array<int> selected = array.new<int>()
+    int k = e.centers.size() - 1
+    while enabled and k >= 0 and selected.size() < UPGRADE_LABEL_CAP
+        if centerExtendedUpgrade(e.centers.get(k))
+            selected.push(k)
+        k -= 1
+    resizeLabels(ids, selected.size())
+    for [i, id] in ids
+        Center z = e.centers.get(selected.get(i))
+        placeMark(e, id, p.get(z.firstPivot + 9).index, z.direction, "9段", color.fuchsia, str.tostring(9 * z.direction))
+    selected.size()
+
+// 第62课 ComputeVirtualTail：仅查询闭合磁带及可选盘中极值，持平时取较晚者。
+drawVirtualTail(Engine e, array<Pivot> p, array<line> ids, bool enabled, bool live, int liveTime, float liveH, float liveL) =>
+    int t = na
+    float best = na
+    Pivot tip = na
+    if enabled and p.size() > 0
+        tip := p.last()
+        int dir = -tip.kind
+        int k = tip.index + 1
+        while k < e.times.size()
+            float px = chartPrice(e, k, dir)
+            if dir * fCmp(px, tip.price()) > 0 and (na(best) or dir * fCmp(px, best) >= 0)
+                t := e.times.get(k)
+                best := px
+            k += 1
+        float px = dir > 0 ? liveH : liveL
+        if live and dir * fCmp(px, tip.price()) > 0 and (na(best) or dir * fCmp(px, best) >= 0)
+            t := liveTime
+            best := px
+    resizeLines(ids, na(t) ? 0 : VIRTUAL_LINE_CAP, color.yellow, 1, line.style_dotted)
+    if not na(t)
+        line id = ids.first()
+        id.set_xy1(e.times.get(tip.index), chartPrice(e, tip.index, tip.kind))
+        id.set_xy2(t, best)
+    not na(t)
+
+statusRow(table panel, int row, string name, string value) =>
+    panel.cell(0, row, name, text_color=color.silver, text_halign=text.align_left, bgcolor=color.rgb(36, 39, 43))
+    panel.cell(1, row, value, text_color=color.white, text_halign=text.align_left, bgcolor=color.rgb(36, 39, 43))
+
+drawStatus(Engine e, table panel, bool preview, bool live) =>
+    if showStatus
+        statusRow(panel, 0, "预设", preset)
+        statusRow(panel, 1, "级别 / 发布", (e.opt.segmentLevel ? "线段" : "笔") + " / " + (e.opt.early ? "Early" : "Standard"))
+        statusRow(panel, 2, "分析起点", e.times.size() > 0 ? str.format_time(e.times.first(), "yyyy-MM-dd HH:mm", syminfo.timezone) : "—")
+        statusRow(panel, 3, "近三根买 / 卖", str.tostring(e.activeBuy) + " / " + str.tostring(e.activeSell))
+        statusRow(panel, 4, "虚笔", preview ? (live ? "盘中预览" : "收盘预览") : "—")
+
+alertPayload(Engine e) =>
+    array<string> rows = array.new<string>()
+    for ev in e.barEvents
+        Signal s = ev.signal
+        string row = '{"action":"' + (ev.revoked ? "revoke" : "appear") + '","bar":' + str.tostring(ev.bar) + ',"eventTime":' + str.tostring(ev.eventTime) + ',"originIndex":' + str.tostring(s.originIndex) + ',"originTime":' + str.tostring(ev.originTime) + ',"type":' + str.tostring(s.code) + ',"stop":' + str.tostring(s.stop, "#.################") + '}'
+        rows.push(row)
+    '{"level":"' + (e.opt.segmentLevel ? "segment" : "stroke") + '","publication":"' + (e.opt.early ? "Early" : "Standard") + '","events":[' + rows.join(",") + ']}'
+
+// 8. 运行不变量与图表入口
+// 第62/67课：端点递增交替；线段必须来自笔链。检查不依赖图表序列，夹具可直接调用。
+checkPath(array<Pivot> p, int from) =>
+    bool ok = true
+    int i = math.max(1, from)
+    while ok and i < p.size()
+        Pivot a = p.get(i - 1)
+        Pivot b = p.get(i)
+        ok := a.index < b.index and a.kind == -b.kind
+        i += 1
+    ok
+
+method audit(Engine this) =>
+    string failure = ""
+    if not checkPath(this.strokes, 0) or not checkPath(this.segments, 0)
+        failure := "端点顺序或方向"
+    for p in this.segments
+        int k = pivotPosition(this.strokes, p.index)
+        if k >= this.strokes.size() or this.strokes.get(k).index != p.index or this.strokes.get(k).kind != p.kind
+            failure := "线段不在笔链"
+            break
+    array<Pivot> pivots = this.opt.segmentLevel ? this.segments : this.strokes
+    for z in this.centers
+        if z.firstPivot < 0 or z.lastPivot >= pivots.size() or z.lastPivot - z.firstPivot < 3 or fGt(z.zd, z.zg) or fGt(z.zg, z.gg) or fLt(z.zd, z.dd)
+            failure := "中枢区间"
+            break
+    if failure != "" and this.invariantOK
+        this.invariantError := failure
+        this.invariantOK := false
+    this.invariantOK
+
+// 输入从 0 开始且逐根连续；Engine 持有本次有序差分，下一次 step 会清空同一事件数组。
+// idx 与结构下标均为零基，barTime 为输入时间戳（毫秒）。v 预留注册量，不参与本主图判定。
+method step(Engine this, int idx, int barTime, float h, float l, float c, float v) =>
+    if idx != this.times.size() or na(barTime) or na(h) or na(l) or fLt(h, l)
+        runtime.error("step 需要连续零基下标、时间和有效高低价")
+    this.barEvents.clear()
+    // 形态保留图表原价；只有 MACD 输入沿用 DLL 的 binary32 精度。
+    this.times.push(barTime)
+    this.highs.push(h)
+    this.lows.push(l)
+    this.energy.append(na(c) ? f32(f32(f32(h) + f32(l)) * 0.5) : f32(c))
+    if this.mergeBar(idx, h, l)
+        Pivot fx = this.detectFractals()
+        if not na(fx)
+            int strokeDirty = this.strokeStream(fx)
+            if strokeDirty >= 0
+                int segmentDirty = this.segmentStream(strokeDirty)
+                array<Pivot> p = this.opt.segmentLevel ? this.segments : this.strokes
+                int dirty = this.opt.segmentLevel ? segmentDirty : strokeDirty
+                int dc = this.opt.scoped ? this.updateScoped(p, dirty) : this.entryCenters(p, dirty)
+                int dm = this.updateMovements(dc)
+                // 前一未变中枢之后是新旧中枢和走势起点的共同下界，亦覆盖被删除的走势。
+                int from = dm > 0 ? this.centers.get(dm - 1).lastPivot : 0
+                this.signalStream(p, math.min(from, dirty), idx, barTime)
+                int stable = math.max(0, this.strokes.size() - 2)
+                this.finalPivots := this.opt.segmentLevel ? math.max(this.finalPivots, segmentFinalCount(this.segmentCP, stable)) : stable
+                this.finalCenters := math.max(this.finalCenters, this.centerFinalCount())
+    this.recentLiveSignals(idx)
+    int prevKey = -1
+    bool inRevokes = false
+    for ev in this.barEvents
+        if ev.revoked and not inRevokes
+            inRevokes := true
+            prevKey := -1
+        int key = signalKey(ev.signal)
+        if (inRevokes and not ev.revoked) or key <= prevKey or ev.signal.originIndex > idx or ev.bar != idx
+            this.invariantOK := false
+            this.invariantError := "事件时序或键顺序"
+        prevKey := key
+    this.invariantOK
+
+// === [PARITY_ENTRY_START] ===
+var Engine engine = newEngine(segmentLevel, scopedFormation, earlyPublication, breakPolicy)
+var array<line> strokeLines = array.new<line>()
+var array<line> segmentLines = array.new<line>()
+var array<line> virtualLine = array.new<line>()
+var array<box> centerBoxes = array.new<box>()
+var array<box> mergedBoxes = array.new<box>()
+var array<box> featureBoxes = array.new<box>()
+var array<label> fractalLabels = array.new<label>()
+var array<label> eigenLabels = array.new<label>()
+var array<label> unfinalizedLabels = array.new<label>()
+var array<label> upgradeLabels = array.new<label>()
+var table status = table.new(position.top_right, 2, 5)
+if barstate.isconfirmed
+    engine.step(bar_index, time, high, low, close, volume)
+    if checkInput
+        engine.audit()
+        if not engine.invariantOK
+            runtime.error(engine.invariantError + " @" + str.tostring(bar_index))
+    if engine.barEvents.size() > 0
+        alert(alertPayload(engine), alert.freq_once_per_bar_close)
+
+array<Pivot> analysisPivots = engine.opt.segmentLevel ? engine.segments : engine.strokes
+if barstate.islastconfirmedhistory or (barstate.islast and barstate.isconfirmed)
+    bool dm = dbg == 1 or dbg == 3
+    bool ds = dbg == 2 or dbg == 3
+    drawPath(engine, engine.strokes, "Extreme", strokeLines, STROKE_LINE_CAP, color.yellow, 1)
+    drawPath(engine, engine.segments, endProjection, segmentLines, SEGMENT_LINE_CAP, color.red, 2)
+    drawCenters(engine, analysisPivots, centerBoxes)
+    drawMerged(engine, dm, mergedBoxes)
+    drawFeatures(engine, ds, featureBoxes)
+    drawFractals(engine, dm, fractalLabels)
+    drawEigen(engine, ds, eigenLabels)
+    drawUnfinalized(engine, analysisPivots, ds, unfinalizedLabels)
+    drawUpgrades(engine, analysisPivots, ds, upgradeLabels)
+if barstate.islastconfirmedhistory or barstate.islast
+    bool live = not barstate.isconfirmed
+    bool preview = drawVirtualTail(engine, analysisPivots, virtualLine, live ? previewInput : dbg >= 2, live, time, high, low)
+    drawStatus(engine, status, preview, live)
+
+int buy = barstate.isconfirmed ? engine.displayedBuy : 0
+int sell = barstate.isconfirmed ? engine.displayedSell : 0
+plotshape(buy == 1, "一买", shape.labelup, location.belowbar, color.red, text="一买", textcolor=color.white, size=size.tiny)
+plotshape(buy == 2, "二买", shape.labelup, location.belowbar, color.red, text="二买", textcolor=color.white, size=size.tiny)
+plotshape(buy == 3, "三买", shape.labelup, location.belowbar, color.red, text="三买", textcolor=color.white, size=size.tiny)
+plotshape(sell == 11, "一卖", shape.labeldown, location.abovebar, color.green, text="一卖", textcolor=color.white, size=size.tiny)
+plotshape(sell == 12, "二卖", shape.labeldown, location.abovebar, color.green, text="二卖", textcolor=color.white, size=size.tiny)
+plotshape(sell == 13, "三卖", shape.labeldown, location.abovebar, color.green, text="三卖", textcolor=color.white, size=size.tiny)
+plot(buy != 0 ? engine.buyStop : na, "买点失效价", color.red, style=plot.style_circles)
+plot(sell != 0 ? engine.sellStop : na, "卖点失效价", color.green, style=plot.style_circles)
+alertcondition(buy != 0, "出现买点", "CZSC 出现买点")
+alertcondition(sell != 0, "出现卖点", "CZSC 出现卖点")
+alertcondition(barstate.isconfirmed and engine.revoked, "结构撤销", "CZSC 信号失效")
+// === [PARITY_ENTRY_END] ===

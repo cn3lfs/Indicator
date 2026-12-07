@@ -77,6 +77,16 @@ INI在DLL首次使用时加载；改文件后重新加载DLL。旧十进制码�
 
 两个 DLL 均静态链接 MinGW 运行时，仅依赖系统自带的 `KERNEL32.dll` / `msvcrt.dll`。
 
+# TradingView Pine Script v6 版本
+
+仓库同时提供单文件 TradingView 主图指标 [`pine/chan-main.pine`](pine/chan-main.pine)：它是本引擎 api v23 的
+Pine Script v6 移植，逐根在闭合 K 线上因果推进，提供笔、线段、中枢、三类买卖点、冻结止损、调试图层与告警，
+零外部库依赖，全文粘贴到 Pine Editor 即可使用。安装、预设对照、绘图配额与手动验收流程见
+[`pine/README.md`](pine/README.md)。
+
+`make test` 现在还会运行 `tests/check_pine.py`，对 Pine 源文件做静态校验；与 C++ Oracle 的 SSE 逐根对齐
+使用 `tests/pine_parity.py`。
+
 # 编译与测试
 
 在 WSL2 中用 MinGW-w64 交叉编译（`sh scripts/bootstrap-wsl-mingw.sh` 安装工具链）：

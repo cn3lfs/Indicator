@@ -43,7 +43,7 @@ ALL_OBJECTS=$(sort $(DLL_OBJECTS) $(TEST_OBJECTS))
 DEPENDS=$(ALL_OBJECTS:.o=.dep)
 
 .PHONY: all mingw32 mingw64 check-mingw32 check-mingw64 mingw32-test-build mingw64-test-build \
-        test test-build formula-test golden release release-check clean
+        test test-build formula-test pine-check pine-parity-harness golden release release-check clean
 
 all: $(DLL_TARGET)
 
@@ -78,7 +78,7 @@ mingw64-test-build: clean
 	@$(MAKE) CROSS_PREFIX=$(MINGW64_PREFIX) EXEEXT=.exe test-build
 	@$(MAKE) clean
 
-test: $(TEST_TARGET) formula-test
+test: $(TEST_TARGET) formula-test pine-check
 	@echo [TE] $(TEST_TARGET)
 	@$(TEST_TARGET)
 
@@ -91,6 +91,14 @@ $(TEST_TARGET): $(TEST_OBJECTS)
 formula-test:
 	@echo [TF] formulas
 	@python3 tests/check_formulas.py
+
+pine-check:
+	@echo [TP] pine
+	@python3 tests/check_pine.py
+
+pine-parity-harness:
+	@mkdir -p $(BUILD_DIR)
+	@python3 tests/pine_parity.py generate-harness --out $(BUILD_DIR)/chan-main-parity-sse.pine
 
 # 重新生成上证样本 golden（算法有意变更后运行，并人工核对 diff）
 golden: $(TEST_TARGET)
