@@ -1,41 +1,48 @@
 //@version=6
 indicator("CZSC 缠论主图 (czsc-tdx)", shorttitle="CZSC", overlay=true, max_lines_count=500, max_boxes_count=500, max_labels_count=500)
-// 1. 声明、输入与预设解析
-// 《缠中说禅教你炒股票108课》第62/67课。Builtins：三种预设共享严格笔、极值与特征序列。
-string preset = input.string("主图", "预设", options=["主图", "0 笔级", "1 线段级", "2 所属线段笔中枢", "自定义"])
-string unitInput = input.string("笔", "级别", options=["笔", "线段"], group="自定义")
-string breakInput = input.string("Keep", "起点被破", options=["Keep", "Revise", "Stroke"], group="自定义")
-string endInput = input.string("Extreme", "线段显示端点", options=["Extreme", "First", "Last"], group="自定义")
-string formationInput = input.string("Entry", "笔中枢归属", options=["Entry", "Segment"], group="自定义")
-string boxInput = input.string("Initial", "中枢显示区间", options=["Initial", "Extended"], group="自定义")
-string publicationInput = input.string("Early", "信号发布", options=["Early", "Standard"], group="自定义")
-int dbg = input.int(0, "DBG", minval=0, maxval=3, tooltip="1 合并K线与分型，2 特征序列、定型与升级，3 全部")
-bool previewInput = input.bool(true, "显示盘中虚笔")
-bool showStatus = input.bool(true, "显示状态表")
-bool checkInput = input.bool(false, "运行结构自检")
-bool custom = preset == "自定义"
-bool segmentLevel = custom ? unitInput == "线段" : preset == "1 线段级"
-bool directed = preset == "主图" or preset == "2 所属线段笔中枢"
-bool scopedFormation = not segmentLevel and (custom ? formationInput == "Segment" : directed)
-bool earlyPublication = custom ? publicationInput == "Early" : directed
-string breakPolicy = custom ? breakInput : "Keep"
-string endProjection = custom ? endInput : "Extreme"
-bool initialBox = not custom or boxInput == "Initial"
+// 1. 配置与显示投影
+string strokeRuleInput = input.string("new", "笔规则", options=["strict", "new", "czsc", "4k", "fractal"], group="笔划分")
+string strokeEndpointInput = input.string("bounded", "笔端点", options=["extreme", "second", "bounded"], group="笔划分")
+string strokeGapInput = input.string("none", "笔中缺口", options=["none", "asbar", "large"], group="笔划分")
+float gapThresholdInput = input.float(0.02, "大缺口阈值", minval=0.0001, maxval=0.9999, step=0.005, group="笔划分")
+string segmentMethodInput = input.string("feature", "线段方法", options=["feature", "featureMerged", "heuristic"], group="线段划分")
+string breakInput = input.string("Revise", "起点被破", options=["Keep", "Revise", "Stroke"], group="线段划分")
+string endInput = input.string("Extreme", "线段显示端点", options=["Extreme", "First", "Last"], group="线段划分")
+string unitInput = input.string("笔", "分析级别", options=["笔", "线段"], group="中枢与买卖点")
+string formationInput = input.string("Segment", "笔中枢归属", options=["Entry", "Segment"], group="中枢与买卖点")
+string boxInput = input.string("Initial", "中枢显示区间", options=["Initial", "Extended"], group="中枢与买卖点")
+string publicationInput = input.string("Early", "信号发布", options=["Early", "Standard"], group="中枢与买卖点")
+int dbg = input.int(0, "DBG", minval=0, maxval=3, tooltip="1 合并K线与分型，2 特征序列、定型与升级，3 全部", group="显示与调试")
+bool previewInput = input.bool(true, "显示盘中虚笔", group="显示与调试")
+bool showStatus = input.bool(true, "显示状态表", group="显示与调试")
+bool checkInput = input.bool(false, "运行结构自检", group="显示与调试")
+string effectiveGap = strokeRuleInput == "fractal" ? "none" : strokeGapInput
+string effectiveEndProjection = segmentMethodInput == "heuristic" ? "Extreme" : endInput
+bool segmentLevel = unitInput == "线段"
+bool scopedFormation = not segmentLevel and formationInput == "Segment"
+bool earlyPublication = publicationInput == "Early"
+bool initialBox = boxInput == "Initial"
 
 // 2. 领域枚举、值记录与检查点
-// 第67/71课。原因分开保存，通达信 EigenReasonCode 才将后两种映射到相同显示码。
+// 第67/71课。原因分开保存，通达信 EigenReasonCode 将修正起点与一笔成段映射到相同显示码。
 enum BreakReason
     noGap
     gapConfirm
     keep
     revise
     singleStroke
+    heuristic
 
 type Options
     bool segmentLevel
     bool scoped
     bool early
     string startBreak
+    string strokeRule
+    string strokeEndpoint
+    string strokeGap
+    float gapThreshold
+    string segmentMethod
 
 type MergedBar
     int first
@@ -56,9 +63,10 @@ type Pivot
     int fxPos
     int firstFeatureIndex = -1
     int lastFeatureIndex = -1
+    bool extensionOnly = false
 
 method clonePivot(Pivot this) =>
-    Pivot.new(this.kind, this.index, this.h, this.l, this.fractalAt, this.merged, this.fxPos, this.firstFeatureIndex, this.lastFeatureIndex)
+    Pivot.new(this.kind, this.index, this.h, this.l, this.fractalAt, this.merged, this.fxPos, this.firstFeatureIndex, this.lastFeatureIndex, this.extensionOnly)
 
 method price(Pivot this) =>
     this.kind == 1 ? this.h : this.l
@@ -109,6 +117,10 @@ type SegmentCheckpoint
     Pivot outBack
     int evidenceSize
     SegmentEvidence evidenceBack
+    int i = 0
+    bool has = false
+    int candidate = 0
+    int protect = 0
 
 type CenterCheckpoint
     int cursor
@@ -187,6 +199,10 @@ type Scan
     int k = 0
     int horizon = 0
     Element left
+    array<Element> seq
+    int trend = 0
+    int midIndex = 1
+    bool exhausted = false
 
 type Boundary
     int extreme = -1
@@ -204,7 +220,17 @@ type Engine
     int mergeDirection = 0
     array<Pivot> fractals
     array<Pivot> raw
+    array<Pivot> ends
+    array<Pivot> boundedFractals
+    Pivot secondExtreme
+    bool secondEligible = false
+    bool secondTried = false
+    array<int> gapUp
+    array<int> gapDown
+    array<int> gapLargeUp
+    array<int> gapLargeDown
     array<Pivot> strokes
+    array<Pivot> segmentAnalysis
     array<Pivot> segments
     array<SegmentCheckpoint> segmentCP
     array<SegmentEvidence> evidences
@@ -231,16 +257,23 @@ type Engine
     bool invariantOK = true
     string invariantError = ""
 
-newEngine(bool useSegments, bool useScopes, bool early, string startBreak) =>
+newEngine(bool useSegments, bool useScopes, bool early, string startBreak, string strokeRule = "strict", string strokeEndpoint = "extreme", string strokeGap = "none", float gapThreshold = 0.02, string segmentMethod = "feature") =>
     Engine e = Engine.new()
-    e.opt := Options.new(useSegments, useScopes and not useSegments, early, startBreak)
+    e.opt := Options.new(useSegments, useScopes and not useSegments, early, startBreak, strokeRule, strokeEndpoint, strokeRule == "fractal" ? "none" : strokeGap, strokeGap == "large" and strokeRule != "fractal" ? gapThreshold : 0.02, segmentMethod)
     e.times := array.new<int>()
     e.highs := array.new<float>()
     e.lows := array.new<float>()
     e.merged := array.new<MergedBar>()
     e.fractals := array.new<Pivot>()
     e.raw := array.new<Pivot>()
+    e.ends := array.new<Pivot>()
+    e.boundedFractals := array.new<Pivot>()
+    e.gapUp := array.new<int>(1, 0)
+    e.gapDown := array.new<int>(1, 0)
+    e.gapLargeUp := array.new<int>(1, 0)
+    e.gapLargeDown := array.new<int>(1, 0)
     e.strokes := array.new<Pivot>()
+    e.segmentAnalysis := array.new<Pivot>()
     e.segments := array.new<Pivot>()
     e.segmentCP := array.new<SegmentCheckpoint>()
     e.evidences := array.new<SegmentEvidence>()
@@ -320,47 +353,196 @@ method detectFractals(Engine this) =>
                 this.fractals.push(fx)
     fx
 
-validStroke(Pivot a, Pivot b) =>
-    b.merged - a.merged >= 4 and (a.kind == -1 ? fGt(b.h, a.h) : fLt(b.l, a.l))
+// 第62/65课跨度及社区缺口口径。前缀差只计 (a.index, b.index] 的同向缺口。
+method spanEnough(Engine this, Pivot a, Pivot b) =>
+    int bonus = 0
+    bool large = false
+    if this.opt.strokeGap != "none"
+        array<int> counts = a.kind < 0 ? this.gapUp : this.gapDown
+        array<int> big = a.kind < 0 ? this.gapLargeUp : this.gapLargeDown
+        bonus := counts.get(b.index + 1) - counts.get(a.index + 1)
+        large := this.opt.strokeGap == "large" and big.get(b.index + 1) > big.get(a.index + 1)
+    int merged = b.merged - a.merged + bonus
+    int original = b.index - a.index + bonus
+    bool enough = switch this.opt.strokeRule
+        "strict" => merged >= 4
+        "new" => merged >= 3 and original >= 4
+        "4k" => merged >= 3 and original >= 3
+        "czsc" => merged >= 3
+        => true
+    large or enough
 
-// 第62/65课：原始端点与细化端点分表。RefineOne 在前端点后八根合并K线内验证两侧成笔。
-method strokeStream(Engine this, Pivot fx) =>
+priceProgress(Pivot a, Pivot b) =>
+    a.kind < 0 ? fGt(b.h, a.h) : fLt(b.l, a.l)
+
+method nested(Engine this, Pivot a, Pivot b) =>
+    this.opt.strokeRule == "czsc" and fCmp(a.h, b.h) * fCmp(a.l, b.l) < 0
+
+method validStroke(Engine this, Pivot a, Pivot b) =>
+    this.opt.strokeRule == "fractal" ? (a.kind < 0 ? fGt(b.h, a.l) : fGt(a.h, b.l)) : this.spanEnough(a, b) and priceProgress(a, b) and not this.nested(a, b)
+
+method addExtreme(Engine this, Pivot fx) =>
     int n = this.raw.size()
-    int dirty = -1
-    if n == 0
-        this.raw.push(fx)
-    else
+    bool extend = n > 0 and fx.kind == this.raw.last().kind
+    bool accept = n == 0 or (extend ? moreExtreme(this.raw.last(), fx) : this.validStroke(this.raw.last(), fx))
+    int changed = -1
+    if accept
+        if extend
+            this.raw.set(n - 1, fx)
+            this.ends.set(n - 1, fx)
+        else
+            this.raw.push(fx)
+            this.ends.push(fx)
+        changed := this.raw.size() - 1
+        int i = changed - 1
+        if i >= 1 and this.opt.strokeRule != "fractal"
+            Pivot prev = this.ends.get(i - 1)
+            Pivot best = this.raw.get(i)
+            int minSpan = this.opt.strokeRule == "strict" ? 4 : 3
+            int maxMerged = this.opt.strokeGap == "none" ? prev.merged + 2 * minSpan : fx.merged - 1
+            int k = prev.fxPos + 1
+            while k < fx.fxPos
+                Pivot f = this.fractals.get(k)
+                if f.merged > maxMerged
+                    break
+                if f.kind == best.kind and this.validStroke(prev, f) and this.validStroke(f, fx) and moreExtreme(best, f)
+                    best := f
+                k += 1
+            if best.index != this.ends.get(i).index
+                changed := i
+            this.ends.set(i, best)
+    changed
+
+// 社区次高/次低：每个因跨度不足而被拒的极值，只给下一个同型分型一次机会。
+method addSecond(Engine this, Pivot fx) =>
+    int n = this.raw.size()
+    bool accept = n == 0
+    bool extend = false
+    if n > 0
         Pivot last = this.raw.last()
-        bool extend = fx.kind == last.kind and moreExtreme(last, fx)
-        bool appendEnd = fx.kind != last.kind and validStroke(last, fx)
-        if extend or appendEnd
+        extend := fx.kind == last.kind
+        if extend
+            accept := moreExtreme(last, fx) and (n == 1 or this.validStroke(this.raw.get(n - 2), fx))
+        else if na(this.secondExtreme) or moreExtreme(this.secondExtreme, fx)
+            accept := this.validStroke(last, fx)
+            if not accept
+                this.secondExtreme := fx
+                this.secondEligible := this.opt.strokeRule != "fractal" and not this.spanEnough(last, fx) and priceProgress(last, fx) and not this.nested(last, fx)
+                this.secondTried := false
+        else if not this.secondTried
+            this.secondTried := true
+            accept := this.secondEligible and this.validStroke(last, fx)
+    if accept
+        if extend
+            this.raw.set(n - 1, fx)
+            this.ends.set(n - 1, fx)
+        else
+            this.raw.push(fx)
+            this.ends.push(fx)
+        this.secondExtreme := na
+        this.secondTried := false
+        this.secondEligible := false
+    accept ? this.raw.size() - 1 : -1
+
+// 社区包络仅查询真实分型之间已封闭的合并K线。a.merged 是第一根相交合并K线。
+method boundedStroke(Engine this, Pivot a, Pivot b) =>
+    bool ok = a.kind != b.kind and a.index >= 0 and a.index < b.index and this.validStroke(a, b) and b.index <= this.merged.last().last
+    if ok
+        float top = a.kind > 0 ? a.h : b.h
+        float bottom = a.kind < 0 ? a.l : b.l
+        int i = a.merged
+        while i < this.merged.size()
+            MergedBar bar = this.merged.get(i)
+            if bar.first > b.index
+                break
+            if bar.last >= a.index and (fGt(bar.h, top) or fLt(bar.l, bottom))
+                ok := false
+                break
+            i += 1
+    ok
+
+method repairBounded(Engine this, Pivot fx, int changedFrom) =>
+    int changed = changedFrom
+    array<Pivot> raw = this.raw
+    while raw.size() >= 2 and not this.boundedStroke(raw.get(raw.size() - 2), raw.last())
+        int n = raw.size()
+        Pivot start = raw.get(n - 2)
+        bool repaired = false
+        int k = start.fxPos + 1
+        while k < fx.fxPos
+            Pivot c = this.boundedFractals.get(k)
+            if c.kind == start.kind and moreExtreme(start, c) and (n < 3 or this.boundedStroke(raw.get(n - 3), c)) and this.boundedStroke(c, fx)
+                start := c
+                repaired := true
+            k += 1
+        if repaired
+            raw.set(n - 2, start)
+            changed := math.min(changed, n - 2)
+            break
+        int anchor = math.max(0, n - 3)
+        while raw.size() > anchor + 1
+            raw.pop()
+        changed := math.min(changed, anchor)
+        Pivot base = raw.last()
+        if base.kind == fx.kind and moreExtreme(base, fx)
+            raw.set(anchor, fx)
+            continue
+        for leg = 0 to 1
+            Pivot origin = raw.last()
+            Pivot best = na
+            k := origin.fxPos + 1
+            while k <= fx.fxPos
+                Pivot c = this.boundedFractals.get(k)
+                if c.kind != origin.kind and this.boundedStroke(origin, c) and (na(best) or moreExtreme(best, c))
+                    best := c
+                k += 1
+            if na(best)
+                break
+            raw.push(best)
+        break
+    changed
+
+method addBounded(Engine this, Pivot fx) =>
+    int changed = -1
+    int n = this.raw.size()
+    if fx.extensionOnly
+        if n > 0
+            Pivot tail = this.ends.last()
+            if tail.kind == fx.kind and fx.index > tail.index and fx.kind * fCmp(fx.price(), tail.price()) > 0
+                this.ends.set(n - 1, fx)
+                changed := n - 1
+    else
+        this.boundedFractals.push(fx)
+        bool extend = n > 0 and fx.kind == this.raw.last().kind
+        if n == 0 or (extend ? moreExtreme(this.raw.last(), fx) : this.boundedStroke(this.raw.last(), fx))
+            bool hadCandidate = n > 0 and this.ends.last().extensionOnly
             if extend
                 this.raw.set(n - 1, fx)
-                if n >= 2
-                    this.strokes.set(n - 1, fx)
-                    dirty := n - 1
             else
-                if n == 1
-                    this.strokes.push(last)
                 this.raw.push(fx)
-                this.strokes.push(fx)
-                dirty := n == 1 ? 0 : n
-            int i = this.raw.size() - 2
-            if i >= 1
-                Pivot prev = this.strokes.get(i - 1)
-                Pivot best = this.raw.get(i)
-                int k = prev.fxPos + 1
-                while k < fx.fxPos
-                    Pivot f = this.fractals.get(k)
-                    if f.merged > prev.merged + 8
-                        break
-                    if f.kind == best.kind and validStroke(prev, f) and validStroke(f, fx) and moreExtreme(best, f)
-                        best := f
-                    k += 1
-                if best.index != this.strokes.get(i).index
-                    dirty := i
-                this.strokes.set(i, best)
-    dirty
+            changed := this.repairBounded(fx, hadCandidate ? n - 1 : this.raw.size() - 1)
+            while this.ends.size() > changed
+                this.ends.pop()
+            for i = changed to this.raw.size() - 1
+                this.ends.push(this.raw.get(i))
+    changed
+
+method strokeStream(Engine this, Pivot fx) =>
+    int changed = switch this.opt.strokeEndpoint
+        "bounded" => this.addBounded(fx)
+        "second" => this.addSecond(fx)
+        => this.addExtreme(fx)
+    if changed >= 0
+        if this.ends.size() < 2
+            changed := this.strokes.size() == 0 ? -1 : 0
+            this.strokes.clear()
+        else
+            changed := math.min(changed, this.strokes.size())
+            while this.strokes.size() > changed
+                this.strokes.pop()
+            for i = changed to this.ends.size() - 1
+                this.strokes.push(this.ends.get(i))
+    changed
 
 makeElement(array<Pivot> p, int inner) =>
     float a = p.get(inner).price()
@@ -386,7 +568,7 @@ method readElement(Scan this, array<Pivot> p, int k) =>
         this.horizon := math.max(this.horizon, inner + 1)
         result := makeElement(p, inner)
     else if this.limit == p.size()
-        this.horizon := UNBOUNDED
+        this.exhausted := true
     result
 
 // 第67/71课 FeatureScan：转折两侧分开，第二元素可向右包含；缺口仍取第二元素原始笔。
@@ -432,15 +614,56 @@ method nextFeature(Scan this, array<Pivot> p) =>
             break
     [first, second, rawSecond, third]
 
+// 第67课旧连续合并口径。再读一个非包含元素才可冻结右侧元素的极值及归属。
+method nextMerged(Scan this, array<Pivot> p) =>
+    Element first = na
+    Element second = na
+    Element third = na
+    while true
+        int m = this.midIndex
+        while this.seq.size() <= m + 2
+            Element cur = this.readElement(p, this.k)
+            if na(cur)
+                break
+            this.k += 1
+            Element last = this.seq.size() > 0 ? this.seq.last() : na
+            if not na(last) and included(last.h, last.l, cur.h, cur.l)
+                if this.trend == 0
+                    this.trend := fGe(math.abs(cur.h - last.h), math.abs(cur.l - last.l)) ? 1 : -1
+                last.mergeElement(cur, this.trend)
+            else
+                if not na(last)
+                    this.trend := fGt(cur.h, last.h) ? 1 : -1
+                this.seq.push(cur)
+        if this.seq.size() <= m + 1
+            break
+        this.midIndex += 1
+        Element a = this.seq.get(m - 1)
+        Element b = this.seq.get(m)
+        Element c = this.seq.get(m + 1)
+        int dir = this.direction
+        if dir * fCmp(b.h, a.h) > 0 and dir * fCmp(b.h, c.h) > 0 and dir * fCmp(b.l, a.l) > 0 and dir * fCmp(b.l, c.l) > 0
+            first := a
+            second := b
+            third := c
+            break
+    [first, second, second, third]
+
+method nextTurn(Scan this, array<Pivot> p, bool mergedMode) =>
+    if mergedMode
+        this.nextMerged(p)
+    else
+        this.nextFeature(p)
+
 featureSpan(array<Pivot> p, Element el) =>
     FeatureSpan.new(p.get(el.firstInner).index, p.get(el.outer).index, el.h, el.l, el.firstInner, el.outer)
 
-findSegmentEnd(array<Pivot> p, int start, int dir) =>
+findSegmentEnd(array<Pivot> p, int start, int dir, bool mergedMode) =>
     int n = p.size()
-    Scan scan = Scan.new(start, dir, n)
+    Scan scan = Scan.new(start, dir, n, seq = array.new<Element>())
     Boundary b = Boundary.new()
     while true
-        [f, m, rawMid, r] = scan.nextFeature(p)
+        [f, m, rawMid, r] = scan.nextTurn(p, mergedMode)
         if na(m)
             b.horizon := UNBOUNDED
             break
@@ -461,18 +684,19 @@ findSegmentEnd(array<Pivot> p, int start, int dir) =>
             int stopAt = tip + 2
             while stopAt < n and dir * fCmp(p.get(stopAt).price(), px) <= 0
                 stopAt += 2
-            Scan reverseScan = Scan.new(tip, -dir, math.min(n, stopAt + 1))
-            [rf, rm, rr, rt] = reverseScan.nextFeature(p)
+            Scan reverseScan = Scan.new(tip, -dir, math.min(n, stopAt + 1), seq = array.new<Element>())
+            [rf, rm, rr, rt] = reverseScan.nextTurn(p, mergedMode)
             b.horizon := math.max(b.horizon, reverseScan.horizon)
             if na(rt)
-                b.horizon := math.max(b.horizon, stopAt < n ? stopAt : UNBOUNDED)
+                b.horizon := math.max(b.horizon, stopAt < n and not reverseScan.exhausted ? stopAt : UNBOUNDED)
                 continue
-            rev := p.get(rt.outer).fractalAt
+            Pivot confirm = p.get(rt.outer)
+            rev := confirm.fractalAt >= 0 ? confirm.fractalAt : confirm.index
         b.extreme := tip
         b.firstIndex := p.get(m.firstInner).index
         b.lastIndex := p.get(m.lastInner).index
         b.evidence := SegmentEvidence.new(-1, p.get(tip).index, dir, gap ? BreakReason.gapConfirm : BreakReason.noGap, rev, featureSpan(p, f), featureSpan(p, m), featureSpan(p, r))
-        b.horizon := math.max(b.horizon, scan.horizon)
+        b.horizon := math.max(b.horizon, scan.exhausted ? UNBOUNDED : scan.horizon)
         break
     b
 
@@ -492,31 +716,84 @@ method pushBreak(Engine this, int at, int dir, BreakReason reason) =>
     this.segments.push(tip)
     this.evidences.push(SegmentEvidence.new(this.segments.size() - 1, tip.index, dir, reason))
 
-method segmentStream(Engine this, int dirty) =>
+method saveSegment(Engine this, int start, int hz, int i, bool has, int candidate, int protect) =>
+    int count = this.evidences.size()
+    this.segmentCP.push(SegmentCheckpoint.new(start, hz, this.segments.size(), this.segments.last().clonePivot(), count, count == 0 ? na : this.evidences.last().cloneSegmentEvidence(), i, has, candidate, protect))
+
+method reviseSegment(Engine this, Pivot tip) =>
+    this.segments.set(this.segments.size() - 1, tip.clonePivot())
+    if this.evidences.size() > 0
+        SegmentEvidence old = this.evidences.last()
+        this.evidences.set(this.evidences.size() - 1, SegmentEvidence.new(old.segmentPivot, tip.index, old.direction, BreakReason.revise))
+    tip.index
+
+// 保护点启发式。检查点只在初始状态、确认分界或保留已确认起点时保存。
+method runHeuristic(Engine this, SegmentCheckpoint cp) =>
+    array<Pivot> p = this.strokes
+    int n = p.size()
+    int start = na(cp) ? 0 : cp.start
+    int hz = na(cp) ? 0 : cp.horizon
+    int i = na(cp) ? 1 : cp.i
+    bool has = not na(cp) and cp.has
+    int candidate = na(cp) ? 0 : cp.candidate
+    int protect = na(cp) ? 0 : cp.protect
+    if na(cp) and n >= 4
+        this.segments.push(p.first().clonePivot())
+        this.saveSegment(start, hz, i, has, candidate, protect)
+    while this.segments.size() > 0 and i < n
+        hz := math.max(hz, i)
+        Pivot origin = p.get(start)
+        Pivot cur = p.get(i)
+        int dir = -origin.kind
+        if cur.kind == origin.kind and origin.kind * fCmp(cur.price(), origin.price()) > 0
+            int top = start + 1
+            int k = start + 3
+            while k < i
+                if moreExtreme(p.get(top), p.get(k))
+                    top := k
+                k += 2
+            if this.segments.size() > 1 and top >= start + 3 and this.opt.startBreak != "Revise"
+                this.pushBreak(top, dir, BreakReason.keep)
+                start := top
+                if this.opt.startBreak == "Stroke" and i == top + 1
+                    this.pushBreak(i, -dir, BreakReason.singleStroke)
+                    start := i
+                i := start + 1
+                has := false
+                this.saveSegment(start, hz, i, has, candidate, protect)
+            else
+                this.reviseSegment(cur)
+                start := i
+                i += 1
+                has := false
+            continue
+        if not has
+            if i - start >= 3 and cur.kind != origin.kind
+                candidate := i
+                protect := i - 1
+                has := true
+        else if cur.kind == p.get(candidate).kind and moreExtreme(p.get(candidate), cur)
+            candidate := i
+            protect := i - 1
+        else if cur.kind == -dir and dir * fCmp(cur.price(), p.get(protect).price()) < 0
+            this.pushBreak(candidate, dir, BreakReason.heuristic)
+            start := candidate
+            has := false
+            i := start + 1
+            this.saveSegment(start, hz, i, has, candidate, protect)
+            continue
+        i += 1
+    if has and this.segments.last().index != p.get(candidate).index
+        this.pushBreak(candidate, -p.get(start).kind, BreakReason.heuristic)
+    this.segments.size()
+
+method runFeature(Engine this, SegmentCheckpoint cp) =>
     array<Pivot> p = this.strokes
     array<Pivot> out = this.segments
-    array<SegmentCheckpoint> cps = this.segmentCP
     int n = p.size()
-    while cps.size() > 0 and cps.last().horizon >= dirty
-        cps.pop()
-    int start = 0
-    int hz = 0
-    int keep = cps.size() == 0 ? 0 : cps.last().outSize - 1
-    // 返回可安全重算的最早位置；即使 Revise 只修改尾值，亦可驱动结构层撤销。
-    if cps.size() > 0
-        SegmentCheckpoint cp = cps.pop()
-        start := cp.start
-        hz := cp.horizon
-        while out.size() > cp.outSize
-            out.pop()
-        out.set(out.size() - 1, cp.outBack.clonePivot())
-        while this.evidences.size() > cp.evidenceSize
-            this.evidences.pop()
-        if cp.evidenceSize > 0
-            this.evidences.set(cp.evidenceSize - 1, cp.evidenceBack.cloneSegmentEvidence())
-    else
-        out.clear()
-        this.evidences.clear()
+    int start = na(cp) ? 0 : cp.start
+    int hz = na(cp) ? 0 : cp.horizon
+    if na(cp)
         while start + 3 < n
             hz := start + 3
             if firstThreeOverlap(p, start)
@@ -524,10 +801,9 @@ method segmentStream(Engine this, int dirty) =>
                 break
             start += 1
     while start + 3 < n
-        int count = this.evidences.size()
-        cps.push(SegmentCheckpoint.new(start, hz, out.size(), out.last().clonePivot(), count, count == 0 ? na : this.evidences.last().cloneSegmentEvidence()))
+        this.saveSegment(start, hz, 0, false, 0, 0)
         int dir = -p.get(start).kind
-        Boundary b = findSegmentEnd(p, start, dir)
+        Boundary b = findSegmentEnd(p, start, dir, this.opt.segmentMethod == "featureMerged")
         hz := math.max(hz, b.horizon)
         int limit = b.extreme < 0 ? n : b.extreme + 1
         int extreme = start
@@ -557,11 +833,7 @@ method segmentStream(Engine this, int dirty) =>
                         start := firstBreak
                     continue
         if extreme != start
-            Pivot tip = p.get(extreme).clonePivot()
-            out.set(out.size() - 1, tip)
-            if count > 0
-                SegmentEvidence old = this.evidences.last()
-                this.evidences.set(count - 1, SegmentEvidence.new(old.segmentPivot, tip.index, old.direction, BreakReason.revise))
+            this.reviseSegment(p.get(extreme))
             start := extreme
             continue
         if b.extreme <= start
@@ -577,7 +849,50 @@ method segmentStream(Engine this, int dirty) =>
         ev.segmentPivot := out.size() - 1
         this.evidences.push(ev)
         start := b.extreme
-    keep
+    out.size()
+
+method syncSegmentAnalysis(Engine this, int keep) =>
+    // 与 SegmentStream::Update 相同，只有几何端点或分界投影改变才向分析级别交付后缀。
+    // 同位置影线转为真实分型时，提前发布沿用上一次交付的端点确认状态。
+    int i = keep
+    while i < this.segmentAnalysis.size() and i < this.segments.size()
+        Pivot old = this.segmentAnalysis.get(i)
+        Pivot cur = this.segments.get(i)
+        if old.index != cur.index or old.kind != cur.kind or old.firstFeatureIndex != cur.firstFeatureIndex or old.lastFeatureIndex != cur.lastFeatureIndex
+            break
+        i += 1
+    int changed = -1
+    if i < this.segmentAnalysis.size() or i < this.segments.size()
+        changed := i
+        while this.segmentAnalysis.size() > i
+            this.segmentAnalysis.pop()
+        while i < this.segments.size()
+            this.segmentAnalysis.push(this.segments.get(i))
+            i += 1
+    changed
+
+method segmentStream(Engine this, int dirty) =>
+    array<SegmentCheckpoint> cps = this.segmentCP
+    while cps.size() > 0 and cps.last().horizon >= dirty
+        cps.pop()
+    SegmentCheckpoint cp = cps.size() > 0 ? cps.pop() : na
+    int keep = na(cp) ? 0 : cp.outSize - 1
+    if na(cp)
+        this.segments.clear()
+        this.evidences.clear()
+    else
+        while this.segments.size() > cp.outSize
+            this.segments.pop()
+        this.segments.set(keep, cp.outBack.clonePivot())
+        while this.evidences.size() > cp.evidenceSize
+            this.evidences.pop()
+        if cp.evidenceSize > 0
+            this.evidences.set(cp.evidenceSize - 1, cp.evidenceBack.cloneSegmentEvidence())
+    if this.opt.segmentMethod == "heuristic"
+        this.runHeuristic(cp)
+    else
+        this.runFeature(cp)
+    this.opt.segmentLevel ? this.syncSegmentAnalysis(keep) : keep
 
 // 4. 结构流：CenterStream、CenterScopes、UpdateMovements、CenterExtendedUpgrade
 pivotPosition(array<Pivot> p, int bar) =>
@@ -739,7 +1054,7 @@ method updateScoped(Engine this, array<Pivot> p, int dirty) =>
             this.centerCP.push(CenterCheckpoint.new(endPos, this.centers.size(), hz))
             this.scopedCP.push(ScopedCheckpoint.new(first, endPos, dir, bound, this.centers.size(), this.centerCP.size(), hz))
         si += 1
-    int stable = segmentFinalCount(this.segmentCP, math.max(0, p.size() - 2))
+    int stable = segmentFinalCount(this.segmentCP, this.opt.strokeEndpoint == "bounded" ? 0 : math.max(0, p.size() - 2))
     this.finalScopeBar := stable >= 2 ? seg.get(stable - 1).index : -1
     keep
 
@@ -991,7 +1306,7 @@ method signalStream(Engine this, array<Pivot> p, int dirty, int idx, int barTime
     for key in keys
         Signal s = candidates.get(key)
         bool live = this.active.contains(key)
-        bool eligible = this.opt.early ? live or (s.pivot == p.size() - 1 and not this.seen.contains(key)) : s.pivot + 1 < p.size()
+        bool eligible = this.opt.early ? not p.get(s.pivot).extensionOnly and p.get(s.pivot).fractalAt >= 0 and (live or (s.pivot == p.size() - 1 and not this.seen.contains(key))) : s.pivot + 1 < p.size()
         if eligible
             Signal frozen = s.cloneSignal()
             if this.opt.early
@@ -1186,6 +1501,7 @@ eigenCode(BreakReason reason) =>
     switch reason
         BreakReason.noGap => 1
         BreakReason.gapConfirm => 2
+        BreakReason.heuristic => 5
         BreakReason.keep => 3
         => 4
 
@@ -1197,7 +1513,7 @@ drawCodes(Engine e, map<int, int> codes, array<label> ids, int budget, bool frac
         int bar = bars.get(i)
         int code = codes.get(bar)
         int magnitude = math.abs(code)
-        string caption = fractal ? (magnitude == 1 ? (code > 0 ? "顶" : "底") : "成") : magnitude == 1 ? "无缺" : magnitude == 2 ? "缺确" : magnitude == 3 ? "破起" : magnitude == 4 ? "修/笔" : "反确"
+        string caption = fractal ? (magnitude == 1 ? (code > 0 ? "顶" : "底") : "成") : magnitude == 1 ? "无缺" : magnitude == 2 ? "缺确" : magnitude == 3 ? "破起" : magnitude == 4 ? "修/笔" : magnitude == 5 ? "保护点" : "反确"
         color ink = fractal ? (magnitude == 1 ? color.aqua : color.gray) : magnitude == 1 ? color.white : magnitude == 2 ? color.yellow : magnitude == 21 ? color.aqua : color.fuchsia
         id.set_xy(e.times.get(bar), chartPrice(e, bar, code))
         id.set_style(code > 0 ? label.style_label_down : label.style_label_up)
@@ -1247,7 +1563,7 @@ drawUnfinalized(Engine e, array<Pivot> p, bool enabled, array<label> ids) =>
     resizeLabels(ids, count)
     for [i, id] in ids
         Pivot tip = p.get(p.size() - count + i)
-        placeMark(e, id, displayIndex(tip, endProjection), tip.kind, "未定", color.gray, "-1")
+        placeMark(e, id, displayIndex(tip, effectiveEndProjection), tip.kind, "未定", color.gray, "-1")
     count
 
 drawUpgrades(Engine e, array<Pivot> p, bool enabled, array<label> ids) =>
@@ -1295,11 +1611,13 @@ statusRow(table panel, int row, string name, string value) =>
 
 drawStatus(Engine e, table panel, bool preview, bool live) =>
     if showStatus
-        statusRow(panel, 0, "预设", preset)
+        string gap = e.opt.strokeGap == "none" ? "" : "/" + e.opt.strokeGap + (e.opt.strokeGap == "large" ? "(" + str.tostring(e.opt.gapThreshold, "#.####") + ")" : "")
+        statusRow(panel, 0, "口径", e.opt.strokeRule + "/" + e.opt.strokeEndpoint + gap + " · " + e.opt.segmentMethod + "/" + e.opt.startBreak)
         statusRow(panel, 1, "级别 / 发布", (e.opt.segmentLevel ? "线段" : "笔") + " / " + (e.opt.early ? "Early" : "Standard"))
         statusRow(panel, 2, "分析起点", e.times.size() > 0 ? str.format_time(e.times.first(), "yyyy-MM-dd HH:mm", syminfo.timezone) : "—")
         statusRow(panel, 3, "近三根买 / 卖", str.tostring(e.activeBuy) + " / " + str.tostring(e.activeSell))
         statusRow(panel, 4, "虚笔", preview ? (live ? "盘中预览" : "收盘预览") : "—")
+        statusRow(panel, 5, "端点 / 归属 / 区间", effectiveEndProjection + " / " + (e.opt.scoped ? "Segment" : "Entry") + " / " + boxInput)
 
 alertPayload(Engine e) =>
     array<string> rows = array.new<string>()
@@ -1340,6 +1658,27 @@ method audit(Engine this) =>
         this.invariantOK := false
     this.invariantOK
 
+// 缺口按原始相邻K线计数，大缺口比例与 DLL 的 binary32 边界同精度。
+method appendGaps(Engine this, int idx, float h, float l) =>
+    bool up = idx > 0 and fGt(l, this.highs.last())
+    bool down = idx > 0 and fLt(h, this.lows.last())
+    bool largeUp = false
+    bool largeDown = false
+    if this.opt.strokeGap == "large"
+        if up and fGt(this.highs.last(), 0)
+            float prev = f32(this.highs.last())
+            largeUp := fGt(f32(f32(f32(l) - prev) / prev), f32(this.opt.gapThreshold))
+        if down and fGt(this.lows.last(), 0)
+            float prev = f32(this.lows.last())
+            largeDown := fGt(f32(f32(prev - f32(h)) / prev), f32(this.opt.gapThreshold))
+    this.gapUp.push(this.gapUp.last() + (up ? 1 : 0))
+    this.gapDown.push(this.gapDown.last() + (down ? 1 : 0))
+    this.gapLargeUp.push(this.gapLargeUp.last() + (largeUp ? 1 : 0))
+    this.gapLargeDown.push(this.gapLargeDown.last() + (largeDown ? 1 : 0))
+
+minDirty(int a, int b) =>
+    a < 0 ? b : b < 0 ? a : math.min(a, b)
+
 // 输入从 0 开始且逐根连续；Engine 持有本次有序差分，下一次 step 会清空同一事件数组。
 // idx 与结构下标均为零基，barTime 为输入时间戳（毫秒）。v 预留注册量，不参与本主图判定。
 method step(Engine this, int idx, int barTime, float h, float l, float c, float v) =>
@@ -1347,26 +1686,36 @@ method step(Engine this, int idx, int barTime, float h, float l, float c, float 
         runtime.error("step 需要连续零基下标、时间和有效高低价")
     this.barEvents.clear()
     // 形态保留图表原价；只有 MACD 输入沿用 DLL 的 binary32 精度。
+    if this.opt.strokeGap != "none"
+        this.appendGaps(idx, h, l)
     this.times.push(barTime)
     this.highs.push(h)
     this.lows.push(l)
     this.energy.append(na(c) ? f32(f32(f32(h) + f32(l)) * 0.5) : f32(c))
-    if this.mergeBar(idx, h, l)
+    bool fresh = this.mergeBar(idx, h, l)
+    int strokeDirty = -1
+    if this.opt.strokeEndpoint == "bounded"
+        // 先喂当根顶、底影线，再喂当根确认的分型；整根只推进一次下游。
+        for k = 0 to 1
+            Pivot wick = Pivot.new(k == 0 ? 1 : -1, idx, h, l, -1, -1, -1, extensionOnly = true)
+            strokeDirty := minDirty(strokeDirty, this.strokeStream(wick))
+    if fresh
         Pivot fx = this.detectFractals()
         if not na(fx)
-            int strokeDirty = this.strokeStream(fx)
-            if strokeDirty >= 0
-                int segmentDirty = this.segmentStream(strokeDirty)
-                array<Pivot> p = this.opt.segmentLevel ? this.segments : this.strokes
-                int dirty = this.opt.segmentLevel ? segmentDirty : strokeDirty
-                int dc = this.opt.scoped ? this.updateScoped(p, dirty) : this.entryCenters(p, dirty)
-                int dm = this.updateMovements(dc)
-                // 前一未变中枢之后是新旧中枢和走势起点的共同下界，亦覆盖被删除的走势。
-                int from = dm > 0 ? this.centers.get(dm - 1).lastPivot : 0
-                this.signalStream(p, math.min(from, dirty), idx, barTime)
-                int stable = math.max(0, this.strokes.size() - 2)
-                this.finalPivots := this.opt.segmentLevel ? math.max(this.finalPivots, segmentFinalCount(this.segmentCP, stable)) : stable
-                this.finalCenters := math.max(this.finalCenters, this.centerFinalCount())
+            strokeDirty := minDirty(strokeDirty, this.strokeStream(fx))
+    if strokeDirty >= 0
+        int segmentDirty = this.segmentStream(strokeDirty)
+        array<Pivot> p = this.opt.segmentLevel ? this.segmentAnalysis : this.strokes
+        int dirty = this.opt.segmentLevel ? segmentDirty : strokeDirty
+        if dirty >= 0
+            int dc = this.opt.scoped ? this.updateScoped(p, dirty) : this.entryCenters(p, dirty)
+            int dm = this.updateMovements(dc)
+            // 前一未变中枢之后是新旧中枢和走势起点的共同下界，亦覆盖被删除的走势。
+            int from = dm > 0 ? this.centers.get(dm - 1).lastPivot : 0
+            this.signalStream(p, math.min(from, dirty), idx, barTime)
+        int stable = this.opt.strokeEndpoint == "bounded" ? 0 : math.max(0, this.strokes.size() - 2)
+        this.finalPivots := this.opt.segmentLevel ? math.max(this.finalPivots, segmentFinalCount(this.segmentCP, stable)) : stable
+        this.finalCenters := math.max(this.finalCenters, this.centerFinalCount())
     this.recentLiveSignals(idx)
     int prevKey = -1
     bool inRevokes = false
@@ -1382,7 +1731,7 @@ method step(Engine this, int idx, int barTime, float h, float l, float c, float 
     this.invariantOK
 
 // === [PARITY_ENTRY_START] ===
-var Engine engine = newEngine(segmentLevel, scopedFormation, earlyPublication, breakPolicy)
+var Engine engine = newEngine(segmentLevel, scopedFormation, earlyPublication, breakInput, strokeRuleInput, strokeEndpointInput, effectiveGap, gapThresholdInput, segmentMethodInput)
 var array<line> strokeLines = array.new<line>()
 var array<line> segmentLines = array.new<line>()
 var array<line> virtualLine = array.new<line>()
@@ -1393,7 +1742,7 @@ var array<label> fractalLabels = array.new<label>()
 var array<label> eigenLabels = array.new<label>()
 var array<label> unfinalizedLabels = array.new<label>()
 var array<label> upgradeLabels = array.new<label>()
-var table status = table.new(position.top_right, 2, 5)
+var table status = table.new(position.top_right, 2, 6)
 if barstate.isconfirmed
     engine.step(bar_index, time, high, low, close, volume)
     if checkInput
@@ -1408,7 +1757,7 @@ if barstate.islastconfirmedhistory or (barstate.islast and barstate.isconfirmed)
     bool dm = dbg == 1 or dbg == 3
     bool ds = dbg == 2 or dbg == 3
     drawPath(engine, engine.strokes, "Extreme", strokeLines, STROKE_LINE_CAP, color.yellow, 1)
-    drawPath(engine, engine.segments, endProjection, segmentLines, SEGMENT_LINE_CAP, color.red, 2)
+    drawPath(engine, engine.segments, effectiveEndProjection, segmentLines, SEGMENT_LINE_CAP, color.red, 2)
     drawCenters(engine, analysisPivots, centerBoxes)
     drawMerged(engine, dm, mergedBoxes)
     drawFeatures(engine, ds, featureBoxes)

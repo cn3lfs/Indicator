@@ -9,7 +9,7 @@ Log records (zero-based; END is exclusive):
   PARITY_SEGMENT|idx|bar|kind|price|fractal_at
   PARITY_CENTER|idx|start|end|zg|zd
   PARITY_EVIDENCE|pivot_bar|direction|reason|has_gap|reverse_confirm_bar|e1_start|e1_end|e1_high|e1_low|...
-  PARITY_SUMMARY|preset|start_break|start|end|events|centers|winners
+  PARITY_SUMMARY|preset|start_break|start|end|events|centers|winners[|stroke_rule|stroke_endpoint|stroke_gap|gap_threshold|segment_method]
 """
 from __future__ import annotations
 
@@ -42,6 +42,10 @@ END_MARKER = "// === [PARITY_ENTRY_END] ==="
 SEAM = re.compile(rf"^{re.escape(START_MARKER)}\r?\n.*?^{re.escape(END_MARKER)}(?=\r?$)",
                   re.MULTILINE | re.DOTALL)
 POLICIES = ("Keep", "Revise", "Stroke")
+STROKE_RULES = ("strict", "new", "czsc", "4k", "fractal")
+STROKE_ENDPOINTS = ("extreme", "second", "bounded")
+STROKE_GAPS = ("none", "asbar", "large")
+SEGMENT_METHODS = ("heuristic", "feature", "featureMerged")
 LOG_RECORD = re.compile(r"\bPARITY_([A-Z_]+)\|([^\r\n]*)")
 SSE_EPOCH = date(1970, 1, 1)
 PRICE_TOL = Decimal("0.015")
@@ -125,6 +129,20 @@ class Coverage(NamedTuple):
     source: str
 
 
+class ReplayOptions(NamedTuple):
+    stroke_rule: str
+    stroke_endpoint: str
+    stroke_gap: str
+    gap_threshold: Decimal
+    segment_method: str
+
+    def log_fields(self):
+        return (*self[:3], format(self.gap_threshold, "f"), self.segment_method)
+
+
+DEFAULT_OPTIONS = ReplayOptions("strict", "extreme", "none", Decimal("0.02"), "feature")
+
+
 class Summary(NamedTuple):
     preset: int
     start_break: str
@@ -133,6 +151,7 @@ class Summary(NamedTuple):
     events: int
     centers: int
     winners: int
+    options: ReplayOptions = DEFAULT_OPTIONS
 
 
 def price(text):
@@ -192,10 +211,12 @@ def replay_range(value):
     return start, end
 
 
-def harness_entry(bars, preset, start_break, span):
+def harness_entry(bars, preset, start_break, span, options):
     start, end = span
     chunks = ",\n".join(f'    "{chunk}"' for chunk in encode_chunks(list(fixture_rows(bars))[:end]))
     segment, directed = str(preset == 1).lower(), str(preset == 2).lower()
+    rule, endpoint, gap, threshold, method = options.log_fields()
+    summary_options = "" if options == DEFAULT_OPTIONS else "|" + "|".join(options.log_fields())
     return f'''{START_MARKER}
 // SSE fixture indices are independent of the chart. Replay the prefix for warmup.
 const int PARITY_START = {start}
@@ -205,7 +226,7 @@ var array<string> parityChunks = array.from(
 {chunks}
 )
 var array<string> parityRows = array.new<string>()
-var Engine e = newEngine({segment}, {directed}, {directed}, "{start_break}")
+var Engine e = newEngine({segment}, {directed}, {directed}, "{start_break}", "{rule}", "{endpoint}", "{gap}", {threshold}, "{method}")
 var int parityIndex = 0
 var int parityEventCount = 0
 var int parityWinnerCount = 0
@@ -225,6 +246,7 @@ parityReason(BreakReason reason) =>
         BreakReason.keep => 3
         BreakReason.revise => 4
         BreakReason.singleStroke => 5
+        BreakReason.heuristic => 6
         => 0
 
 paritySpan(FeatureSpan span) =>
@@ -279,7 +301,7 @@ if barstate.isconfirmed and parityIndex < PARITY_END
                 str.tostring(ev.pivotBar), str.tostring(ev.direction), str.tostring(parityReason(ev.reason)),
                 ev.reason == BreakReason.gapConfirm ? "1" : "0", str.tostring(ev.reverseConfirmBar),
                 paritySpan(ev.e1), paritySpan(ev.e2), paritySpan(ev.e3))
-        log.info("PARITY_SUMMARY|{preset}|{start_break}|{start}|{end}|{{0}}|{{1}}|{{2}}",
+        log.info("PARITY_SUMMARY|{preset}|{start_break}|{start}|{end}|{{0}}|{{1}}|{{2}}{summary_options}",
             str.tostring(parityEventCount), str.tostring(e.centers.size()), str.tostring(parityWinnerCount))
 
 if barstate.islastconfirmedhistory and last_bar_index + 1 < PARITY_END
@@ -287,7 +309,7 @@ if barstate.islastconfirmedhistory and last_bar_index + 1 < PARITY_END
 {END_MARKER}'''
 
 
-def generate_harness(path, preset, start_break, span):
+def generate_harness(path, preset, start_break, span, options=DEFAULT_OPTIONS):
     if path.resolve() == PRODUCTION or path.exists() and path.samefile(PRODUCTION):
         raise ValueError("harness output must be separate from the production Pine file")
     source = PRODUCTION.read_bytes().decode("utf-8")
@@ -296,7 +318,7 @@ def generate_harness(path, preset, start_break, span):
     match = SEAM.search(source)
     if match is None:
         raise ValueError(f"{PRODUCTION}: parity entry markers must be ordered on separate lines")
-    entry = harness_entry(sse_series(), preset, start_break, span)
+    entry = harness_entry(sse_series(), preset, start_break, span, options)
     if match[0].startswith(START_MARKER + "\r\n"):
         entry = entry.replace("\n", "\r\n")
     result = source[:match.start()] + entry + source[match.end():]
@@ -340,9 +362,15 @@ def evidence_record(row):
     return Evidence(row.pivotBar, row.direction, row.reason, row.hasGap, row.reverseConfirmBar, *spans)
 
 
-def dll_oracle(path, preset, start_break, span):
+def dll_oracle(path, preset, start_break, span, options):
     lib = czsc_export.CzscLib(path)
     cfg = lib.default_config()
+    cfg.strokeRule = STROKE_RULES.index(options.stroke_rule)
+    cfg.strokeEndpoint = STROKE_ENDPOINTS.index(options.stroke_endpoint)
+    # Match newEngine's effective gap policy for fractal strokes.
+    cfg.strokeGap = STROKE_GAPS.index("none" if options.stroke_rule == "fractal" else options.stroke_gap)
+    cfg.gapThreshold = float(options.gap_threshold)
+    cfg.segmentMethod = SEGMENT_METHODS.index(options.segment_method)
     cfg.centerStrokeFormation = int(preset == 2)
     cfg.signalsPublication = int(preset == 2)
     cfg.segmentStartBreak = POLICIES.index(start_break)
@@ -393,20 +421,21 @@ def dll_oracle(path, preset, start_break, span):
         api.czsc_session_free(session)
 
 
-def oracle_records(preset, start_break, span, dll_path=DEFAULT_DLL):
+def oracle_records(preset, start_break, span, dll_path=DEFAULT_DLL, *, options=DEFAULT_OPTIONS):
     start, end = span
     records = []
     if dll_path is not None and dll_path.is_file():
-        events, snapshots, final = dll_oracle(dll_path, preset, start_break, span)
+        events, snapshots, final = dll_oracle(dll_path, preset, start_break, span, options)
         center_count = snapshots[-1].centers
-    elif (preset, start_break) == (2, "Keep"):
+    elif (preset, start_break, options) == (2, "Keep", DEFAULT_OPTIONS):
         events, fixture_centers = read_directed_fixture()
         snapshots = []
         final = fixture_centers if end == ROW_COUNT else []
         center_count = len(final) if end == ROW_COUNT else -1
         records.append(Coverage("fixture"))
     else:
-        raise ValueError(f"preset {preset} / {start_break} requires a v23 DLL at {DEFAULT_DLL} "
+        raise ValueError(f"preset {preset} / {start_break} / {'/'.join(options.log_fields())} "
+                         f"requires a v23 DLL at {DEFAULT_DLL} "
                          "or an exported oracle via --oracle for compare")
 
     # Mirrors the TDX event projections: last on ties, three bars,
@@ -441,12 +470,17 @@ def oracle_records(preset, start_break, span, dll_path=DEFAULT_DLL):
         if snapshots:
             records.append(snapshots[bar - start])
     records.extend(final)
-    records.append(Summary(preset, start_break, start, end, event_count, center_count, winner_count))
+    records.append(Summary(preset, start_break, start, end, event_count, center_count, winner_count, options))
     return records
 
 
 def format_record(record):
-    return f"PARITY_{TAGS[type(record)]}|" + "|".join("na" if field is None else str(field) for field in record)
+    fields = record
+    if isinstance(record, Summary):
+        fields = record[:-1]
+        if record.options != DEFAULT_OPTIONS:
+            fields += record.options.log_fields()
+    return f"PARITY_{TAGS[type(record)]}|" + "|".join("na" if field is None else str(field) for field in fields)
 
 
 def read_log(path):
@@ -465,10 +499,15 @@ def read_log(path):
                     raise ValueError(f"{path}:{rows.line_num}: TradingView runtime failure: {payload}")
                 try:
                     record, converters = SCHEMAS[tag]
-                    fields = payload.strip().split("|")
+                    fields = [field.strip() for field in payload.split("|")]
+                    options = ()
+                    if record is Summary and len(fields) == len(converters) + len(DEFAULT_OPTIONS):
+                        fields, extra = fields[:len(converters)], fields[len(converters):]
+                        rule, endpoint, gap, threshold, method = extra
+                        options = (ReplayOptions(rule, endpoint, gap, price(threshold), method),)
                     if len(fields) != len(converters):
                         raise ValueError(f"expected {len(converters)} fields, found {len(fields)}")
-                    records.append(record(*(convert(field.strip()) for convert, field in zip(converters, fields))))
+                    records.append(record(*(convert(field) for convert, field in zip(converters, fields)), *options))
                 except (KeyError, ValueError) as exc:
                     raise ValueError(f"{path}:{rows.line_num}: malformed PARITY_{tag}: {exc}") from exc
     if not records or not isinstance(records[-1], Summary) or any(isinstance(r, Summary) for r in records[:-1]):
@@ -519,13 +558,18 @@ def validate_full_oracle(records):
             raise ValueError(f"full oracle has {count} PARITY_{TAGS[kind]} rows, expected {expected}")
 
 
-def compare_log(path, oracle_path, preset, tol, dll_path=DEFAULT_DLL):
+def compare_log(path, oracle_path, preset, tol, dll_path=DEFAULT_DLL, *, start_break=None, options=DEFAULT_OPTIONS):
     tv = read_log(path)
     summary = tv[-1]
     if summary.preset != preset:
         raise ValueError(f"{path}: summary preset {summary.preset} differs from --preset {preset}")
     if summary.preset not in (0, 1, 2) or summary.start_break not in POLICIES:
         raise ValueError(f"{path}: invalid preset or start-break policy in summary")
+    if start_break is not None and summary.start_break != start_break:
+        raise ValueError(f"{path}: summary policy {summary.start_break} differs from --start-break {start_break}")
+    if summary.options != options:
+        raise ValueError(f"{path}: summary settings {'/'.join(summary.options.log_fields())} "
+                         f"differ from requested settings {'/'.join(options.log_fields())}")
     if not 0 <= summary.start < summary.end <= ROW_COUNT:
         raise ValueError(f"{path}: invalid SSE range in summary")
     if any(isinstance(record, Coverage) for record in tv):
@@ -533,12 +577,13 @@ def compare_log(path, oracle_path, preset, tol, dll_path=DEFAULT_DLL):
     if oracle_path:
         oracle = read_log(oracle_path)
     else:
-        oracle = oracle_records(summary.preset, summary.start_break, (summary.start, summary.end), dll_path)
+        oracle = oracle_records(summary.preset, summary.start_break, (summary.start, summary.end),
+                                dll_path, options=options)
     fixture_only = oracle[0] == Coverage("fixture")
     if fixture_only:
         expected = oracle[-1]
-        if (expected.preset, expected.start_break) != (2, "Keep"):
-            raise ValueError("fixture coverage requires preset 2 / Keep")
+        if (expected.preset, expected.start_break, expected.options) != (2, "Keep", DEFAULT_OPTIONS):
+            raise ValueError("fixture coverage requires preset 2 / Keep / classic algorithms")
         checked = (Event, Winner, Summary)
         if expected.end == ROW_COUNT:
             checked += (Center,)
@@ -565,7 +610,8 @@ def compare_log(path, oracle_path, preset, tol, dll_path=DEFAULT_DLL):
             for kind, label in ((Stroke, "stroke endpoints"), (Segment, "segment endpoints"),
                                 (Evidence, "evidence rows"), (Snapshot, "snapshots")))
         coverage = ""
-    return 0, (f"PASS {counts} (preset {summary.preset}, {summary.start_break}, "
+    profile = "" if options == DEFAULT_OPTIONS else f", {'/'.join(options.log_fields())}"
+    return 0, (f"PASS {counts} (preset {summary.preset}, {summary.start_break}{profile}, "
                f"SSE {summary.start}:{summary.end}, price tolerance {tol}){coverage}")
 
 
@@ -596,12 +642,12 @@ def self_test():
         assert SEAM.sub("", source) == SEAM.sub("", production)
         embedded = re.search(r"parityChunks = array.from\(\r?\n(.*?)\r?\n\)", source, re.DOTALL)[1]
         assert re.findall(r'"([^"]+)"', embedded) == chunks
-        assert 'newEngine(false, true, true, "Keep")' in source
+        assert 'newEngine(false, true, true, "Keep", "strict", "extreme", "none", 0.02, "feature")' in source
         assert "e.step(parityIndex, fixtureTime, h, l, c, v)" in source and "e.audit()" in source
         generate_harness(path, 1, "Revise", (290, 310))
         assert not check(path)
         ranged = path.read_text(encoding="utf-8")
-        assert 'newEngine(true, false, false, "Revise")' in ranged
+        assert 'newEngine(true, false, false, "Revise", "strict", "extreme", "none", 0.02, "feature")' in ranged
         assert "PARITY_START = 290" in ranged and "PARITY_END = 310" in ranged
         for tag in ("STROKE", "SEGMENT", "EVIDENCE", "SNAP"):
             assert f"PARITY_{tag}|" in ranged
@@ -642,31 +688,26 @@ def self_test():
                                          [first._replace(stop=first.stop + Decimal("0.016")), *canonical[1:]],
                                          PRICE_TOL)
 
-        if DEFAULT_DLL.is_file():
-            keep = oracle_records(2, "Keep", (290, 310))
-            snapshots = {r.bar: r for r in keep if isinstance(r, Snapshot)}
-            assert list(snapshots) == list(range(290, 310))
-            assert snapshots[294].last_center_end == 280 and snapshots[309].last_center_end == 308
-            assert compare_records(events[:2], [r for r in keep if isinstance(r, Event)], PRICE_TOL) is None
-            write_csv(keep)
-            assert compare_log(log, None, 2, PRICE_TOL)[0] == 0
-            subset_prefix = compare_log(log, None, 2, PRICE_TOL, dll_path=None)
-            assert subset_prefix[0] == 0 and "unchecked:" in subset_prefix[1] and "final centers" in subset_prefix[1]
-            revised = oracle_records(2, "Revise", (1970, ROW_COUNT))
-            # Restoring evidenceBack preserves the feature span for pivot 1310.
-            restored_bar = 1310
-            oracle_source = "C++ DLL v23"
-        else:
-            # Minimal Revise log to exercise the same parser and comparator without a DLL.
-            revised = [
-                Snapshot(10, 2, 2, 0, -1, -1, None, None),
-                Stroke(0, 1, -1, Decimal("10"), 2), Stroke(1, 8, 1, Decimal("12"), 9),
-                Segment(0, 1, -1, Decimal("10"), 2), Segment(1, 8, 1, Decimal("12"), 9),
-                Evidence(8, 1, 1, 0, -1, *([1, 8, Decimal(12), Decimal(10)] * 3)),
-                Summary(2, "Revise", 10, 11, 0, 0, 0),
-            ]
-            restored_bar = 8
-            oracle_source = "synthetic Revise log"
+        if not DEFAULT_DLL.is_file():
+            raise ValueError(f"Pine parity self-test requires a v23 DLL at {DEFAULT_DLL}")
+        full_keep = oracle_records(2, "Keep", span)
+        validate_full_oracle(full_keep)
+        for kind, expected_rows in ((Event, events), (Center, centers)):
+            mismatch = compare_records(expected_rows, [r for r in full_keep if isinstance(r, kind)], PRICE_TOL)
+            assert mismatch is None, mismatch
+        keep = oracle_records(2, "Keep", (290, 310))
+        snapshots = {r.bar: r for r in keep if isinstance(r, Snapshot)}
+        assert list(snapshots) == list(range(290, 310))
+        assert snapshots[294].last_center_end == 280 and snapshots[309].last_center_end == 308
+        assert compare_records(events[:2], [r for r in keep if isinstance(r, Event)], PRICE_TOL) is None
+        write_csv(keep)
+        assert compare_log(log, None, 2, PRICE_TOL)[0] == 0
+        subset_prefix = compare_log(log, None, 2, PRICE_TOL, dll_path=None)
+        assert subset_prefix[0] == 0 and "unchecked:" in subset_prefix[1] and "final centers" in subset_prefix[1]
+
+        revised = oracle_records(2, "Revise", (1970, ROW_COUNT))
+        # Restoring evidenceBack preserves the feature span for pivot 1310.
+        restored_bar = 1310
         write_oracle(revised)
         write_csv(revised)
         structural_pass = compare_log(log, expected, 2, PRICE_TOL)
@@ -682,6 +723,37 @@ def self_test():
         assert evidence_failure[0] == 1 and f"first mismatch at record {i + 1}, e1_start" in evidence_failure[1]
         assert "PARITY_EVIDENCE|" in evidence_failure[1], evidence_failure
 
+        pine_defaults = DEFAULT_OPTIONS._replace(stroke_rule="new", stroke_endpoint="bounded")
+        generate_harness(path, 2, "Revise", span, pine_defaults)
+        assert not check(path)
+        source = path.read_text(encoding="utf-8")
+        assert 'newEngine(false, true, true, "Revise", "new", "bounded", "none", 0.02, "feature")' in source
+        assert "BreakReason.heuristic => 6" in source
+        assert "PARITY_SUMMARY|2|Revise|0|2038|{0}|{1}|{2}|new|bounded|none|0.02|feature" in source
+        default_replay = oracle_records(2, "Revise", span, options=pine_defaults)
+        for kind, count in ((Stroke, 150), (Segment, 13), (Center, 13), (Event, 56), (Evidence, 12)):
+            actual = sum(isinstance(r, kind) for r in default_replay)
+            assert actual == count, f"Pine default has {actual} PARITY_{TAGS[kind]} rows, expected {count}"
+        write_oracle(default_replay)
+        write_csv(default_replay)
+        default_pass = compare_log(log, None, 2, PRICE_TOL, start_break="Revise", options=pine_defaults)
+        assert default_pass[0] == 0, default_pass[1]
+        assert compare_log(log, expected, 2, PRICE_TOL, options=pine_defaults) == default_pass
+        try:
+            compare_log(log, expected, 2, PRICE_TOL)
+        except ValueError as exc:
+            assert "summary settings" in str(exc)
+        else:
+            raise AssertionError("accepted a Pine default log with classic settings")
+
+        heuristic = DEFAULT_OPTIONS._replace(segment_method="heuristic")
+        heuristic_replay = oracle_records(2, "Keep", span, options=heuristic)
+        reasons = {r.reason for r in heuristic_replay if isinstance(r, Evidence)}
+        assert 6 in reasons, reasons
+        write_oracle(heuristic_replay)
+        write_csv(heuristic_replay)
+        assert compare_log(log, expected, 2, PRICE_TOL, options=heuristic)[0] == 0
+
         log.write_text("[2026-01-01T00:00:00.000Z]: PARITY_ERROR|invariant|309|bad state\n", encoding="utf-8")
         try:
             read_log(log)
@@ -692,9 +764,12 @@ def self_test():
     print(f"Pine parity self-test PASS ({len(rows)} SSE rows, {len(chunks)} chunks, "
           f"{len(centers)} centers, {len(events)} events)")
     print(f"  fixture comparison: {passed[1]}")
+    print("  classic preset 2 / Keep (C++ DLL v23): full fixture matches, stop 3153.21 at bars 294 and 309")
     print(f"  event mutation: {failed[1].splitlines()[0]}")
-    print(f"  structural comparison ({oracle_source}): {structural_pass[1]}")
+    print(f"  structural comparison (C++ DLL v23): {structural_pass[1]}")
     print(f"  Revise evidence mutation: {evidence_failure[1].splitlines()[0]}")
+    print(f"  Pine default (C++ DLL v23, harness static check PASS): {default_pass[1]}")
+    print("  Heuristic evidence (C++ DLL v23): reason 6")
 
 
 def main():
@@ -713,20 +788,35 @@ def main():
     compare = commands.add_parser("compare", help="compare TradingView Pine Logs with an oracle")
     compare.add_argument("tv_log", type=Path)
     compare.add_argument("--oracle", type=Path)
-    compare.add_argument("--preset", type=int, choices=(0, 1, 2), default=2,
-                         help="require this preset (default: 2)")
+    compare.add_argument("--preset", type=int, choices=(0, 1, 2), default=2, help="require this preset (default: 2)")
+    compare.add_argument("--start-break", choices=POLICIES, help="require this policy (default: read the log)")
     compare.add_argument("--price-tol", type=price, default=PRICE_TOL)
+    for command in (generate, export, compare):
+        command.add_argument("--stroke-rule", choices=STROKE_RULES, default=DEFAULT_OPTIONS.stroke_rule)
+        command.add_argument("--stroke-endpoint", choices=STROKE_ENDPOINTS, default=DEFAULT_OPTIONS.stroke_endpoint)
+        command.add_argument("--stroke-gap", choices=STROKE_GAPS, default=DEFAULT_OPTIONS.stroke_gap)
+        command.add_argument("--gap-threshold", type=price, default=DEFAULT_OPTIONS.gap_threshold)
+        command.add_argument("--segment-method", choices=SEGMENT_METHODS, default=DEFAULT_OPTIONS.segment_method)
     args = parser.parse_args()
     try:
         if args.self_test:
             self_test()
-        elif args.command == "generate-harness":
-            generate_harness(args.out, args.preset, args.start_break, args.range)
+            return 0
+        if args.command is None:
+            parser.error("choose a subcommand or --self-test")
+        options = ReplayOptions(args.stroke_rule, args.stroke_endpoint, args.stroke_gap,
+                                args.gap_threshold, args.segment_method)
+        if not 0 < ctypes.c_float(float(options.gap_threshold)).value < 1:
+            parser.error("--gap-threshold must be strictly between 0 and 1 in DLL precision")
+        if args.command == "generate-harness":
+            generate_harness(args.out, args.preset, args.start_break, args.range, options)
             start, end = args.range
-            print(f"generated {args.out} (preset {args.preset}, {args.start_break}, SSE {start}:{end})")
+            profile = "" if options == DEFAULT_OPTIONS else f", {'/'.join(options.log_fields())}"
+            print(f"generated {args.out} (preset {args.preset}, {args.start_break}{profile}, SSE {start}:{end})")
             print("Pine v6 static validation PASS")
         elif args.command == "export-oracle":
-            output = "\n".join(map(format_record, oracle_records(args.preset, args.start_break, args.range))) + "\n"
+            records = oracle_records(args.preset, args.start_break, args.range, options=options)
+            output = "\n".join(map(format_record, records)) + "\n"
             if args.out:
                 args.out.write_text(output, encoding="utf-8")
             else:
@@ -734,11 +824,10 @@ def main():
         elif args.command == "compare":
             if args.price_tol < 0:
                 parser.error("--price-tol must be nonnegative")
-            code, message = compare_log(args.tv_log, args.oracle, args.preset, args.price_tol)
+            code, message = compare_log(args.tv_log, args.oracle, args.preset, args.price_tol,
+                                        start_break=args.start_break, options=options)
             print(message)
             return code
-        else:
-            parser.error("choose a subcommand or --self-test")
     except (AssertionError, RuntimeError, OSError, ValueError, csv.Error) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
