@@ -16,12 +16,25 @@ int dbg = input.int(0, "DBG", minval=0, maxval=3, tooltip="1 合并K线与分型
 bool previewInput = input.bool(true, "显示盘中虚笔", group="显示与调试")
 bool showStatus = input.bool(true, "显示状态表", group="显示与调试")
 bool checkInput = input.bool(false, "运行结构自检", group="显示与调试")
-string effectiveGap = strokeRuleInput == "fractal" ? "none" : strokeGapInput
-string effectiveEndProjection = segmentMethodInput == "heuristic" ? "Extreme" : endInput
-bool segmentLevel = unitInput == "线段"
-bool scopedFormation = not segmentLevel and formationInput == "Segment"
-bool earlyPublication = publicationInput == "Early"
-bool initialBox = boxInput == "Initial"
+// 输入白名单兜底：防止原地覆盖旧版脚本时图表按旧槽位灌入非法字符串，回退至安全默认值。
+string strokeRule = strokeRuleInput == "strict" or strokeRuleInput == "new" or strokeRuleInput == "czsc" or strokeRuleInput == "4k" or strokeRuleInput == "fractal" ? strokeRuleInput : "new"
+string strokeEndpoint = strokeEndpointInput == "extreme" or strokeEndpointInput == "second" or strokeEndpointInput == "bounded" ? strokeEndpointInput : "bounded"
+string rawGap = strokeGapInput == "none" or strokeGapInput == "asbar" or strokeGapInput == "large" ? strokeGapInput : "none"
+string effectiveGap = strokeRule == "fractal" ? "none" : rawGap
+string segmentMethod = segmentMethodInput == "feature" or segmentMethodInput == "featureMerged" or segmentMethodInput == "heuristic" ? segmentMethodInput : "feature"
+string startBreak = breakInput == "Keep" or breakInput == "Revise" or breakInput == "Stroke" ? breakInput : "Revise"
+string rawEnd = endInput == "Extreme" or endInput == "First" or endInput == "Last" ? endInput : "Extreme"
+string effectiveEndProjection = segmentMethod == "heuristic" ? "Extreme" : rawEnd
+string unitMode = unitInput == "笔" or unitInput == "线段" ? unitInput : "笔"
+string formationMode = formationInput == "Entry" or formationInput == "Segment" ? formationInput : "Segment"
+string boxMode = boxInput == "Initial" or boxInput == "Extended" ? boxInput : "Initial"
+string publicationMode = publicationInput == "Early" or publicationInput == "Standard" ? publicationInput : "Early"
+float effectiveGapThreshold = na(gapThresholdInput) or gapThresholdInput <= 0 or gapThresholdInput >= 1 ? 0.02 : gapThresholdInput
+bool staleInputs = strokeRule != strokeRuleInput or strokeEndpoint != strokeEndpointInput or rawGap != strokeGapInput or segmentMethod != segmentMethodInput or startBreak != breakInput or rawEnd != endInput or unitMode != unitInput or formationMode != formationInput or boxMode != boxInput or publicationMode != publicationInput
+bool segmentLevel = unitMode == "线段"
+bool scopedFormation = not segmentLevel and formationMode == "Segment"
+bool earlyPublication = publicationMode == "Early"
+bool initialBox = boxMode == "Initial"
 
 // 2. 领域枚举、值记录与检查点
 // 第67/71课。原因分开保存，通达信 EigenReasonCode 将修正起点与一笔成段映射到相同显示码。
@@ -369,7 +382,8 @@ method spanEnough(Engine this, Pivot a, Pivot b) =>
         "new" => merged >= 3 and original >= 4
         "4k" => merged >= 3 and original >= 3
         "czsc" => merged >= 3
-        => true
+        "fractal" => true
+        => merged >= 4
     large or enough
 
 priceProgress(Pivot a, Pivot b) =>
@@ -1612,12 +1626,12 @@ statusRow(table panel, int row, string name, string value) =>
 drawStatus(Engine e, table panel, bool preview, bool live) =>
     if showStatus
         string gap = e.opt.strokeGap == "none" ? "" : "/" + e.opt.strokeGap + (e.opt.strokeGap == "large" ? "(" + str.tostring(e.opt.gapThreshold, "#.####") + ")" : "")
-        statusRow(panel, 0, "口径", e.opt.strokeRule + "/" + e.opt.strokeEndpoint + gap + " · " + e.opt.segmentMethod + "/" + e.opt.startBreak)
+        statusRow(panel, 0, "口径", e.opt.strokeRule + "/" + e.opt.strokeEndpoint + gap + " · " + e.opt.segmentMethod + "/" + e.opt.startBreak + (staleInputs ? " [请重置设置]" : ""))
         statusRow(panel, 1, "级别 / 发布", (e.opt.segmentLevel ? "线段" : "笔") + " / " + (e.opt.early ? "Early" : "Standard"))
         statusRow(panel, 2, "分析起点", e.times.size() > 0 ? str.format_time(e.times.first(), "yyyy-MM-dd HH:mm", syminfo.timezone) : "—")
         statusRow(panel, 3, "近三根买 / 卖", str.tostring(e.activeBuy) + " / " + str.tostring(e.activeSell))
         statusRow(panel, 4, "虚笔", preview ? (live ? "盘中预览" : "收盘预览") : "—")
-        statusRow(panel, 5, "端点 / 归属 / 区间", effectiveEndProjection + " / " + (e.opt.scoped ? "Segment" : "Entry") + " / " + boxInput)
+        statusRow(panel, 5, "端点 / 归属 / 区间", effectiveEndProjection + " / " + (e.opt.scoped ? "Segment" : "Entry") + " / " + boxMode)
 
 alertPayload(Engine e) =>
     array<string> rows = array.new<string>()
@@ -1731,7 +1745,7 @@ method step(Engine this, int idx, int barTime, float h, float l, float c, float 
     this.invariantOK
 
 // === [PARITY_ENTRY_START] ===
-var Engine engine = newEngine(segmentLevel, scopedFormation, earlyPublication, breakInput, strokeRuleInput, strokeEndpointInput, effectiveGap, gapThresholdInput, segmentMethodInput)
+var Engine engine = newEngine(segmentLevel, scopedFormation, earlyPublication, startBreak, strokeRule, strokeEndpoint, effectiveGap, effectiveGapThreshold, segmentMethod)
 var array<line> strokeLines = array.new<line>()
 var array<line> segmentLines = array.new<line>()
 var array<line> virtualLine = array.new<line>()
